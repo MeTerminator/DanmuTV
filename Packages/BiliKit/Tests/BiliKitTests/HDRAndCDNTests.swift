@@ -64,6 +64,22 @@ final class HDRSelectionTests: XCTestCase {
             .videos.map(\.id), [126, 120], "only-highest keeps the SDR fallback under HDR")
     }
 
+    func testManualDolbyVisionCanSwitchFromAVC() {
+        let i = info(videos: all)
+        let prefs = StreamPreferences(preferredCodec: 7, allowHDR: true, allowDolbyVision: true, manualQuality: 126)
+        XCTAssertEqual(StreamSelector.hdrQualityIDs(i, prefs), [125, 126])
+        XCTAssertEqual(StreamSelector.select(i, prefs)?.videos.map(\.id), [126])
+        XCTAssertEqual(StreamSelector.select(i, prefs)?.thumbnailVideo?.codecID, 7)
+        XCTAssertEqual(StreamSelector.hdrQualityIDs(i, StreamPreferences(supportedCodecs: [7], allowDolbyVision: true)), [])
+    }
+
+    func testAdvertisedDolbyVisionWithoutDeliveredTrackIsUnavailable() {
+        let i = info(videos: [all[3]])
+        var advertised = i
+        advertised.qualities = [(126, "杜比视界"), (80, "1080P")]
+        XCTAssertTrue(StreamSelector.hdrQualityIDs(advertised, StreamPreferences(allowDolbyVision: true)).isEmpty)
+    }
+
     func testAudioChoice() {
         let dolby = [a(30250, "ec-3", bw: 640_000)]
         let flac = a(30251, "fLaC", bw: 1_000_000)
@@ -125,7 +141,7 @@ final class CDNPolicyTests: XCTestCase {
         XCTAssertFalse(CDNHealth.isCertificateError(URLError(.timedOut)))
     }
 
-    func testFastLoadUsesOneMirrorAndNoThumbnails() {
+    func testFastLoadUsesOneMirror() {
         let s = StreamSelection(videos: [v(80, "avc1", codecID: 7)], audio: a(30280, "mp4a.40.2"))
         var multi = s
         multi.videos[0].urls = [official, akamai]
@@ -280,7 +296,9 @@ final class CDNRewriteTests: XCTestCase {
         let audio = DashStream(id: 30280, codecs: "mp4a.40.2", codecID: 0, width: 0, height: 0, frameRate: 0, bandwidth: 1,
                                urls: [official], initRange: 0 ... 9, indexRange: 10 ... 19)
         let onlyHDR = HLSSession(selection: StreamSelection(videos: [hdr], audio: audio), policy: CDNPolicy(), fastLoad: false) { _, _ in Data() }
-        XCTAssertFalse(onlyHDR.masterPlaylist(scheme: "s").contains("I-FRAME"), "no SDR variant: no thumbnail stream")
+        let hdrPreview = onlyHDR.masterPlaylist(scheme: "s").split(separator: "\n").first { $0.hasPrefix("#EXT-X-I-FRAME") }
+        XCTAssertTrue(hdrPreview?.contains("VIDEO-RANGE=PQ") == true)
+        XCTAssertTrue(hdrPreview?.contains(#"SUPPLEMENTAL-CODECS="dvh1.08.06/db1p""#) == true)
         let both = HLSSession(selection: StreamSelection(videos: [hdr, sdr], audio: audio), policy: CDNPolicy(), fastLoad: true) { _, _ in Data() }
         let master = both.masterPlaylist(scheme: "s")
         let iframe = master.split(separator: "\n").first { $0.hasPrefix("#EXT-X-I-FRAME") }

@@ -43,11 +43,13 @@ public struct StreamSelection: Equatable, Sendable {
     public var videos: [DashStream]
     public var audio: DashStream
     public var audioIsAtmos = false
+    public var thumbnailVideo: DashStream?
 
-    public init(videos: [DashStream], audio: DashStream, audioIsAtmos: Bool = false) {
+    public init(videos: [DashStream], audio: DashStream, audioIsAtmos: Bool = false, thumbnailVideo: DashStream? = nil) {
         self.videos = videos
         self.audio = audio
         self.audioIsAtmos = audioIsAtmos
+        self.thumbnailVideo = thumbnailVideo
     }
 
     public var hasHDR: Bool { videos.contains(where: \.isHDR) }
@@ -58,22 +60,42 @@ public enum StreamSelector {
     /// Anything above this counts as high frame rate (Bilibili offers 24/25/30 and 50/60).
     static let highFrameRateThreshold = 40.0
 
-    public static func select(_ info: PlayInfo, _ prefs: StreamPreferences) -> StreamSelection? {
-        var candidates = info.videos.filter { prefs.supportedCodecs.contains($0.codecID) }
-        if prefs.filterHighFramerate { candidates.removeAll { $0.frameRate > highFrameRateThreshold } }
-        // HDR is mostly 4K: offered only when the cap allows 4K.
-        if prefs.maxQuality > 0 { candidates.removeAll { $0.isHDR ? prefs.maxQuality < 120 : $0.id > prefs.maxQuality } }
-        // HDR / DV are a separate rung on top of an SDR ladder: the player starts on the HDR variant
-        // when the display supports it and can always fall back to SDR.
-        let hdrCandidates = candidates.filter { s in
-            s.isHDR && (s.isDolbyVision ? prefs.allowDolbyVision : prefs.allowHDR)
+    private static func candidates(_ info: PlayInfo, _ prefs: StreamPreferences) -> [DashStream] {
+        info.videos.filter { stream in
+            guard prefs.supportedCodecs.contains(stream.codecID),
+                  !prefs.filterHighFramerate || stream.frameRate <= highFrameRateThreshold
+            else { return false }
+            if stream.isHDR {
+                return (prefs.maxQuality == 0 || prefs.maxQuality >= 120)
+                    && (stream.isDolbyVision ? prefs.allowDolbyVision : prefs.allowHDR)
+            }
+            return prefs.maxQuality == 0 || stream.id <= prefs.maxQuality
         }
-        candidates.removeAll(where: \.isHDR)
+    }
+
+    public static func hdrQualityIDs(_ info: PlayInfo, _ prefs: StreamPreferences) -> Set<Int> {
+        Set(candidates(info, prefs).filter(\.isHDR).map(\.id))
+    }
+
+    public static func select(_ info: PlayInfo, _ prefs: StreamPreferences) -> StreamSelection? {
+        let eligible = candidates(info, prefs)
+        let hdrCandidates = eligible.filter(\.isHDR)
+        var candidates = eligible.filter { !$0.isHDR }
+        let thumbnail = candidates.min {
+            ($0.codecID == 7 ? 0 : 1, $0.bandwidth) < ($1.codecID == 7 ? 0 : 1, $1.bandwidth)
+        }
+        // A manual HDR pick can switch codecs without mixing codec families in the HLS ladder.
+        if let manual = prefs.manualQuality, let hdr = hdrCandidates.filter({ $0.id == manual }).max(by: { $0.bandwidth < $1.bandwidth }) {
+            return selection([hdr], info, prefs, thumbnail: thumbnail)
+        }
 
         // One codec family per master playlist keeps ABR switches seamless.
         let order = [prefs.preferredCodec] + codecFallbackOrder.filter { $0 != prefs.preferredCodec }
         let best = Dictionary(grouping: candidates, by: \.codecID).mapValues { $0.map(\.id).max() ?? 0 }
-        guard let top = best.values.max() else { return nil }
+        guard let top = best.values.max() else {
+            guard let hdr = hdrCandidates.max(by: { ($0.isDolbyVision ? 1 : 0, $0.bandwidth) < ($1.isDolbyVision ? 1 : 0, $1.bandwidth) }) else { return nil }
+            return selection([hdr], info, prefs, thumbnail: thumbnail)
+        }
         // A preferred HEVC/AV1 family that tops out lower than another family (Bilibili transcodes
         // HEVC late, so new uploads may have AVC 1080P but HEVC only 480P) loses to the better one.
         // An explicit AVC preference is honoured as-is: users pick it for compatibility.
@@ -86,10 +108,8 @@ public enum StreamSelector {
         }
         candidates = candidates.filter { $0.codecID == family }
         // HDR/DV are HEVC: only stacked on an HEVC ladder (one codec family per master).
-        // Dolby Vision is preferred when allowed; a manual pick of a specific HDR id wins.
-        let hdrSameFamily = hdrCandidates.filter { $0.codecID == family }
-        let hdr = prefs.manualQuality.flatMap { m in hdrSameFamily.filter { $0.id == m }.max { $0.bandwidth < $1.bandwidth } }
-            ?? hdrSameFamily.max { ($0.isDolbyVision ? 1 : 0, $0.bandwidth) < ($1.isDolbyVision ? 1 : 0, $1.bandwidth) }
+        let hdr = hdrCandidates.filter { $0.codecID == family }
+            .max { ($0.isDolbyVision ? 1 : 0, $0.bandwidth) < ($1.isDolbyVision ? 1 : 0, $1.bandwidth) }
 
         // Best stream per quality id, highest quality first.
         var bestPerID: [Int: DashStream] = [:]
@@ -99,23 +119,23 @@ public enum StreamSelector {
         var videos = bestPerID.values.sorted { ($0.id, $0.bandwidth) > ($1.id, $1.bandwidth) }
 
         if let manual = prefs.manualQuality {
-            if let hdr, hdr.id == manual {
-                videos = [hdr]
-            } else {
-                // The exact quality, or the best one below it; if none, stay adaptive.
-                let picked = videos.drop { $0.id > manual }.prefix(1)
-                if !picked.isEmpty { videos = Array(picked) }
-            }
+            // The exact quality, or the best one below it; if none, stay adaptive.
+            let picked = videos.drop { $0.id > manual }.prefix(1)
+            if !picked.isEmpty { videos = Array(picked) }
         } else {
             if prefs.onlyHighest { videos = Array(videos.prefix(1)) }
             if let hdr { videos.insert(hdr, at: 0) }
         }
-        guard !videos.isEmpty else { return nil }
+        return selection(videos, info, prefs, thumbnail: thumbnail)
+    }
 
+    private static func selection(_ videos: [DashStream], _ info: PlayInfo, _ prefs: StreamPreferences,
+                                  thumbnail: DashStream?) -> StreamSelection?
+    {
         let dolby = prefs.preferDolbyAudio ? info.dolbyAudios.max { $0.bandwidth < $1.bandwidth } : nil
         let flac = prefs.preferLosslessAudio ? info.flacAudio : nil
         guard let audio = dolby ?? flac ?? info.audios.max(by: { $0.bandwidth < $1.bandwidth }) else { return nil }
-        return StreamSelection(videos: videos, audio: audio, audioIsAtmos: dolby != nil && info.dolbyIsAtmos)
+        return StreamSelection(videos: videos, audio: audio, audioIsAtmos: dolby != nil && info.dolbyIsAtmos, thumbnailVideo: thumbnail)
     }
 }
 
@@ -146,10 +166,9 @@ public enum HLSPlaylist {
     /// streams), each mirror with its own audio group, so AVPlayer fails over to the next mirror by itself
     /// when one stops serving mid-playback.
     ///
-    /// `iFrameVariant` adds an I-frame stream (that variant's segments) so the tvOS scrubber can show
-    /// thumbnails: the system transport bar only takes thumbnails from HLS I-frame playlists.
+    /// The system transport bar reads thumbnails from an HLS I-frame rendition.
     public static func master(_ selection: StreamSelection, mirrors: Int = 1,
-                              iFrameVariant: Int? = nil, iFrameURI: String? = nil,
+                              iFrameVariant: Int? = nil, iFrameURI: String? = nil, iFrameStream: DashStream? = nil,
                               startVariant: Int? = nil,
                               attributes: (Int) -> (codecs: String, supplemental: String?, range: String)? = { _ in nil },
                               videoURI: (_ variant: Int, _ mirror: Int) -> String,
@@ -186,12 +205,28 @@ public enum HLSPlaylist {
                 lines.append(videoURI(i, m))
             }
         }
-        if let i = iFrameVariant, selection.videos.indices.contains(i) {
+        if let iFrameStream, let iFrameURI {
+            lines.append(iFrameRendition(iFrameStream, hls: iFrameStream.hlsVideo, uri: iFrameURI))
+        } else if let i = iFrameVariant, selection.videos.indices.contains(i) {
             let v = selection.videos[i]
             let hls = attributes(i) ?? v.hlsVideo
-            lines.append(#"#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=\#(peak(v.bandwidth)),CODECS="\#(hls.codecs)",RESOLUTION=\#(v.width)x\#(v.height),VIDEO-RANGE=\#(hls.range),URI="\#(iFrameURI ?? videoURI(i, 0))""#)
+            lines.append(iFrameRendition(v, hls: hls, uri: iFrameURI ?? videoURI(i, 0)))
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func iFrameRendition(_ stream: DashStream, hls: (codecs: String, supplemental: String?, range: String),
+                                        uri: String) -> String
+    {
+        var attributes = [
+            "BANDWIDTH=\(peak(stream.bandwidth))",
+            #"CODECS="\#(hls.codecs)""#,
+            "RESOLUTION=\(stream.width)x\(stream.height)",
+            "VIDEO-RANGE=\(hls.range)",
+            #"URI="\#(uri)""#,
+        ]
+        if let supplemental = hls.supplemental { attributes.append(#"SUPPLEMENTAL-CODECS="\#(supplemental)""#) }
+        return "#EXT-X-I-FRAME-STREAM-INF:" + attributes.joined(separator: ",")
     }
 
     /// Media playlist addressing byte ranges of one fMP4 file. `iFramesOnly` makes it the I-frame

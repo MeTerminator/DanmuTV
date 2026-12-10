@@ -26,7 +26,7 @@ public final class HLSSession: @unchecked Sendable {
     private var _lastError: String?
 
     public static let maxMirrors = 3
-    /// 快速加载模式: a single mirror and no thumbnail stream, so playback starts with the fewest requests.
+    /// 快速加载模式: a single mirror and an SDR startup variant when available.
     public let fastLoad: Bool
 
     public convenience init(selection: StreamSelection, preferOfficialCDN: Bool, fetch: @escaping RangeFetcher) {
@@ -41,8 +41,11 @@ public final class HLSSession: @unchecked Sendable {
         for (i, v) in selection.videos.enumerated() {
             urls["v\(i)"] = CDN.ordered(v.urls, policy: policy)
         }
-        trackURLs = urls
         mirrors = fastLoad ? 1 : max(1, min(Self.maxMirrors, urls.values.map(\.count).min() ?? 1))
+        if let thumbnail = selection.thumbnailVideo, !selection.videos.contains(thumbnail) {
+            urls["iframe"] = CDN.ordered(thumbnail.urls, policy: policy)
+        }
+        trackURLs = urls
     }
 
     /// Candidate URLs per track, for the debug panel.
@@ -58,8 +61,11 @@ public final class HLSSession: @unchecked Sendable {
     public var hosts: [String: String] { lock.withLock { _hosts } }
     public var lastError: String? { lock.withLock { _lastError } }
 
-    /// Index of the lowest SDR variant (thumbnails come from it).
-    var thumbnailVariant: Int? { selection.videos.lastIndex { !$0.isHDR } }
+    /// Reuse the playback index when the preview track is also in the quality ladder.
+    private var thumbnailVariant: Int? {
+        if let thumbnail = selection.thumbnailVideo { return selection.videos.firstIndex(of: thumbnail) }
+        return selection.videos.lastIndex { !$0.isHDR } ?? selection.videos.indices.last
+    }
 
     /// Fast load starts on a mid-quality SDR variant (<= 1080P) instead of the top one.
     var startVariant: Int? {
@@ -95,6 +101,7 @@ public final class HLSSession: @unchecked Sendable {
     public func masterPlaylist(scheme: String) -> String {
         HLSPlaylist.master(selection, mirrors: mirrors, iFrameVariant: thumbnailVariant,
                            iFrameURI: "\(scheme)://play/iframe.m3u8",
+                           iFrameStream: thumbnailVariant == nil ? selection.thumbnailVideo : nil,
                            startVariant: startVariant,
                            attributes: { self.attributes(variant: $0) },
                            videoURI: { "\(scheme)://play/v\($0)m\($1).m3u8" },
@@ -104,11 +111,11 @@ public final class HLSSession: @unchecked Sendable {
     /// Media playlist for a name like "v0m1" (variant 0, mirror 1) or "am0" (audio, mirror 0).
     public func mediaPlaylist(named name: String) async throws -> String {
         if name == "iframe" {
-            // Thumbnails come from the lowest SDR variant.
-            guard let i = thumbnailVariant else { throw URLError(.fileDoesNotExist) }
-            let stream = selection.videos[i]
-            let index = try await segmentIndex("v\(i)", stream: stream, startingAt: 0)
-            guard let url = lock.withLock({ servedURLs["v\(i)"] }) ?? trackURLs["v\(i)"]?.first else { throw URLError(.fileDoesNotExist) }
+            let track = thumbnailVariant.map { "v\($0)" } ?? "iframe"
+            guard let stream = thumbnailVariant.map({ selection.videos[$0] }) ?? selection.thumbnailVideo,
+                  trackURLs[track]?.isEmpty == false else { throw URLError(.fileDoesNotExist) }
+            let index = try await segmentIndex(track, stream: stream, startingAt: 0)
+            guard let url = lock.withLock({ servedURLs[track] }) ?? trackURLs[track]?.first else { throw URLError(.fileDoesNotExist) }
             return HLSPlaylist.media(stream, url: url, index: index, iFramesOnly: true)
         }
         guard let split = name.lastIndex(of: "m"), let mirror = Int(name[name.index(after: split)...]) else {

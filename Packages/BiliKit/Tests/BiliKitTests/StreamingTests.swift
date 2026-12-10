@@ -274,6 +274,30 @@ final class PlaybackPolicyTests: XCTestCase {
 }
 
 final class IFrameStreamTests: XCTestCase {
+    func testManualHDROffersSeparateAVCThumbnailsWithoutChangingPlayback() async throws {
+        let preview = stream(16, 7, urls: ["https://preview.example/low.m4s"])
+        let hdr = stream(126, 12, urls: ["https://primary.example/hdr.m4s", "https://mirror.example/hdr.m4s"])
+        let aac = audio(urls: ["https://primary.example/a.m4s", "https://mirror.example/a.m4s"])
+        let streams = info([hdr, preview], audios: [aac])
+        let selection = try XCTUnwrap(StreamSelector.select(streams, StreamPreferences(allowDolbyVision: true, manualQuality: 126)))
+        XCTAssertEqual(selection.videos, [hdr])
+        let index = Fixture.data("avc480.sidx")
+        let session = HLSSession(selection: selection, preferOfficialCDN: false) { url, range in
+            XCTAssertEqual(url.host, "preview.example")
+            XCTAssertEqual(range, preview.indexRange)
+            return index
+        }
+        XCTAssertEqual(session.mirrors, 2)
+        let master = session.masterPlaylist(scheme: "bilihls")
+        let rendition = try XCTUnwrap(master.split(separator: "\n").first { $0.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") })
+        XCTAssertTrue(rendition.contains(#"CODECS="avc1.640033""#))
+        XCTAssertTrue(rendition.contains(#"URI="bilihls://play/iframe.m3u8""#))
+        let playlist = try await session.mediaPlaylist(named: "iframe")
+        XCTAssertTrue(playlist.contains("#EXT-X-I-FRAMES-ONLY"))
+        XCTAssertTrue(playlist.contains("https://preview.example/low.m4s"))
+        XCTAssertFalse(playlist.contains("hdr.m4s"))
+    }
+
     func testLowestVariantAdvertisedAsIFrameStream() {
         let sel = StreamSelection(videos: [stream(80, 12), stream(16, 12)], audio: audio())
         let master = HLSPlaylist.master(sel, mirrors: 2, iFrameVariant: 1, videoURI: { "v\($0)m\($1)" }, audioURI: { "am\($0)" })

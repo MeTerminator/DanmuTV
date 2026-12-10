@@ -18,6 +18,7 @@ final class VideoActions {
     var message: String?
     var showFavoritePicker = false
     var showCoinPicker = false
+    private(set) var isSendingTriple = false
 
     init(aid: Int, bvid: String, ownerMid: Int, copyright: Int = 1) {
         self.aid = aid > 0 ? aid : (BVID.aid(from: bvid) ?? 0)
@@ -53,6 +54,33 @@ final class VideoActions {
         r.coins += count
         if alsoLike { r.liked = true }
         await perform(r, success: "投币成功 ×\(count)") { try await API.coin(aid: self.aid, count: count, alsoLike: alsoLike) }
+    }
+
+    func triple() async {
+        guard requireLogin(), aid > 0, !isSendingTriple else { return }
+        isSendingTriple = true
+        defer { isSendingTriple = false }
+        let account = BiliClient.shared.currentAccount?.mid
+        do {
+            let result = try await API.triple(aid: aid)
+            guard BiliClient.shared.currentAccount?.mid == account else { return }
+            let updated = try? await API.relation(aid: aid, bvid: bvid)
+            guard BiliClient.shared.currentAccount?.mid == account else { return }
+            var current = relation ?? Relation()
+            current.liked = current.liked || result.liked
+            current.coins = min(coinLimit, current.coins + result.coins)
+            current.favorited = current.favorited || result.favorited
+            relation = updated ?? current
+
+            var completed: [String] = []
+            if result.liked { completed.append("点赞") }
+            if result.coins > 0 { completed.append("投币 ×\(result.coins)") }
+            if result.favorited { completed.append("收藏") }
+            message = completed.isEmpty ? "本次三连未新增互动" : "已完成：" + completed.joined(separator: "、")
+        } catch {
+            guard BiliClient.shared.currentAccount?.mid == account else { return }
+            message = error.localizedDescription
+        }
     }
 
     func toggleFollow() async {
@@ -156,6 +184,10 @@ struct VideoActionRow: View {
                 else if compact { Task { await actions.quickFavorite() } }
                 else { actions.showFavoritePicker = true }
             }
+            ActionButton(title: "一键三连", systemImage: "hand.thumbsup.circle") {
+                Task { await actions.triple() }
+            }
+            .disabled(actions.isSendingTriple)
             ActionButton(title: "稍后再看", systemImage: actions.inWatchLater ? "clock.fill" : "clock",
                          isOn: actions.inWatchLater) { Task { await actions.toggleWatchLater() } }
             if showFollow, actions.ownerMid > 0 {

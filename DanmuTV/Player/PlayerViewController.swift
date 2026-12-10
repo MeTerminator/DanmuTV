@@ -361,6 +361,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private func makeItem(_ info: PlayInfo) async throws -> (AVPlayerItem, DashResourceLoader?) {
         let headers = ["AVURLAssetHTTPHeaderFieldsKey": BiliClient.mediaHeaders]
+        Log.player.info("playurl qn offered \(info.qualities.map(\.id), privacy: .public), DASH qn delivered \(Set(info.videos.map(\.id)).sorted(), privacy: .public), HDR modes \(AVPlayer.availableHDRModes.rawValue)")
         if info.hasDash, let selection = StreamSelector.select(info, preferences()) {
             let loader = DashResourceLoader(selection: selection, policy: AppSettings.shared.cdnPolicy,
                                             fastLoad: AppSettings.shared.fastLoad)
@@ -839,6 +840,11 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         } else {
             lines.append("视频  \(Int(size.width))×\(Int(size.height))  （单文件 MP4）")
         }
+        if let info = playInfo {
+            let delivered = Set(info.videos.map(\.id)).sorted(by: >)
+            let hdr = StreamSelector.hdrQualityIDs(info, preferences()).sorted(by: >)
+            lines.append("画质  DASH \(delivered) · 可选 HDR \(hdr) · 显示模式 \(AVPlayer.availableHDRModes.rawValue)")
+        }
         if let a = loader?.selection.audio {
             lines.append("音频  \(a.codecs)  \(a.bandwidth / 1000) kbps\(loader?.selection.audioIsAtmos == true ? "  Atmos" : "")")
         }
@@ -868,24 +874,22 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private func updateMenus() {
         guard let info = playInfo else { return }
+        let codec = loader?.selection.videos.first?.codecID
+        let sdrIDs = info.videos.filter { !$0.isHDR && (codec == nil || $0.codecID == codec) }.map(\.id)
+        let qualityIDs = Set(sdrIDs).union(StreamSelector.hdrQualityIDs(info, preferences())).sorted(by: >)
         // Rebuilding while a menu is open collapses it on tvOS: only rebuild when something changed.
-        let signature = [String(describing: manualQuality), String(loader?.selection.videos.map(\.id).description ?? ""),
+        let signature = [String(describing: manualQuality), qualityIDs.description, String(loader?.selection.videos.map(\.id).description ?? ""),
                          "\(overlay.danmakuEnabled)\(overlay.danmakuArea)\(overlay.hasMask)\(overlay.maskEnabled)", subtitles.map(\.id).joined(),
                          selectedSubtitle?.id ?? "-", "\(loopEnabled)\(mirrored)\(showsDebug)"].joined(separator: "|")
         guard signature != menuSignature else { return }
         menuSignature = signature
-        var menus: [UIMenuElement] = [qualityMenu(info), danmakuMenu()]
+        var menus: [UIMenuElement] = [qualityMenu(info, ids: qualityIDs), danmakuMenu()]
         if !subtitles.isEmpty { menus.append(subtitleMenu()) }
         menus.append(playbackMenu())
         transportBarCustomMenuItems = menus
     }
 
-    private func qualityMenu(_ info: PlayInfo) -> UIMenu {
-        let codec = loader?.selection.videos.first?.codecID
-        // Qualities offered in the codec family actually playing, best first.
-        let ids = Array(Set(info.videos.filter { codec == nil || $0.codecID == codec }.map(\.id)))
-            .filter { !(125 ... 126).contains($0) }
-            .sorted(by: >)
+    private func qualityMenu(_ info: PlayInfo, ids: [Int]) -> UIMenu {
         var actions = [UIAction(title: "自动", state: manualQuality == nil ? .on : .off) { [weak self] _ in
             self?.selectQuality(nil)
         }]

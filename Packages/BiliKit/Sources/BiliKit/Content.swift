@@ -326,8 +326,29 @@ extension API {
         }
     }
 
+    public enum VideoSearchOrder: String, CaseIterable, Identifiable, Sendable {
+        case relevance = "totalrank", latest = "pubdate", mostViewed = "click"
+        case mostDanmaku = "dm", mostCollected = "stow"
+
+        public var id: String { rawValue }
+
+        public var title: String {
+            switch self {
+            case .relevance: return "综合排序"
+            case .latest: return "最新发布"
+            case .mostViewed: return "最多播放"
+            case .mostDanmaku: return "最多弹幕"
+            case .mostCollected: return "最多收藏"
+            }
+        }
+    }
+
     /// Video results (also works logged out, unlike the typed endpoint).
-    public static func searchVideos(_ keyword: String, page: Int) async throws -> (items: [VideoItem], hasMore: Bool) {
+    public static func searchVideos(_ keyword: String, page: Int, order: VideoSearchOrder = .relevance) async throws -> (items: [VideoItem], hasMore: Bool) {
+        if order != .relevance {
+            let sorted = try await searchResults(keyword, kind: .video, page: page, order: order)
+            return (sorted.results.map(VideoItem.init(archive:)), sorted.hasMore)
+        }
         let d = try await client.get("https://api.bilibili.com/x/web-interface/wbi/search/all/v2", ["keyword": keyword, "page": String(page)], sign: .wbi)["data"]
         let videos = d["result"].array.first { $0["result_type"].stringValue == "video" }?["data"].array ?? []
         return (videos.map(VideoItem.init(archive:)), page < d["numPages"].intValue)
@@ -335,8 +356,14 @@ extension API {
 
     /// Typed search: raw result objects, mapped by the caller per kind.
     public static func search(_ keyword: String, kind: SearchKind, page: Int) async throws -> (results: [JSON], hasMore: Bool) {
+        try await searchResults(keyword, kind: kind, page: page)
+    }
+
+    private static func searchResults(_ keyword: String, kind: SearchKind, page: Int, order: VideoSearchOrder? = nil) async throws -> (results: [JSON], hasMore: Bool) {
+        var parameters = ["keyword": keyword, "search_type": kind.rawValue, "page": String(page)]
+        if let order { parameters["order"] = order.rawValue }
         let d = try await client.get("https://api.bilibili.com/x/web-interface/wbi/search/type",
-                                     ["keyword": keyword, "search_type": kind.rawValue, "page": String(page)], sign: .wbi)["data"]
+                                     parameters, sign: .wbi)["data"]
         if d["v_voucher"].exists, !d["result"].exists { throw BiliError.api(code: -352, message: "") }
         // live_room nests its rooms under result.live_room.
         let results = d["result"]["live_room"].exists ? d["result"]["live_room"].array : d["result"].array
@@ -522,6 +549,12 @@ extension API {
     public static func coin(aid: Int, count: Int, alsoLike: Bool) async throws {
         _ = try await client.post("https://api.bilibili.com/x/web-interface/coin/add",
                                   ["aid": String(aid), "multiply": String(count), "select_like": alsoLike ? "1" : "0"], csrf: true)
+    }
+
+    public static func triple(aid: Int) async throws -> (liked: Bool, coins: Int, favorited: Bool) {
+        let result = try await client.post("https://api.bilibili.com/x/web-interface/archive/like/triple",
+                                           ["aid": String(aid)], csrf: true)["data"]
+        return (result["like"].bool, result["coin"].bool ? result["multiply"].intValue : 0, result["fav"].bool)
     }
 
     public static func setFavorite(aid: Int, add: [Int], remove: [Int]) async throws {
