@@ -15,7 +15,7 @@ struct PlaybackFallbacks {
     var forceAVC = false
     /// An HDR/DV variant failed: retry in SDR.
     var hdrFailed = false
-    /// Dolby/FLAC audio failed: retry with AAC.
-    var audioFailed = false
+    /// Audio formats that failed for this page.
+    var failedAudioFormats: Set<StreamAudioFormat> = []
     var recoveryAttempts = 0
 }

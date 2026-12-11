@@ -195,8 +195,7 @@ public struct CastRequest: Equatable, Sendable {
 
 /// SSDP messages and the UPnP description that make the official app list the TV as a 小电视.
 /// Identifiers the official phone app checks before it sends a video's identity. They are protocol interoperability
-/// values, not a claim of origin: the device is always listed as "Danmu TV · …" (friendlyName / modelName), and DanmuTV
-/// is not affiliated with Bilibili.
+/// values. DanmuTV is not affiliated with Bilibili.
 public enum CastInterop {
     /// UPnP `manufacturer` of Bilibili TV receivers.
     public static let manufacturer = "Bilibili Inc."
@@ -206,6 +205,10 @@ public enum CastInterop {
 }
 
 public enum CastDiscovery {
+    public static let modelName = "云视听小电视"
+
+    public static func displayName(device: String) -> String { "\(modelName) · \(device)" }
+
     public static let multicastHost = "239.255.255.250"
     public static let multicastPort: UInt16 = 1900
     public static let server = "Linux/3.0.0 UPnP/1.0 Platinum/1.0.5.13"
@@ -288,8 +291,8 @@ public enum CastDiscovery {
         <friendlyName>\(xmlEscaped(name))</friendlyName>
         <manufacturer>\(CastInterop.manufacturer)</manufacturer>
         <manufacturerURL>\(CastInterop.manufacturerURL)</manufacturerURL>
-        <modelDescription>DanmuTV projection receiver</modelDescription>
-        <modelName>DanmuTV</modelName>
+        <modelDescription>\(modelName)</modelDescription>
+        <modelName>\(modelName)</modelName>
         <modelNumber>1</modelNumber>
         <UDN>uuid:\(uuid)</UDN>
         <serviceList>\(list)</serviceList>

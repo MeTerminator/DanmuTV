@@ -66,6 +66,29 @@ final class PlayInfoTests: XCTestCase {
         XCTAssertEqual(info.qualityName(32), "清晰 480P")
     }
 
+    func testParsesGroupedAndFlatSpecialAudio() throws {
+        let fixture = try JSON(data: Fixture.data("playurl_dash.json"))
+        func audio(_ id: Int, _ codecs: String) -> [String: Any] {
+            ["id": id, "codecs": codecs, "bandwidth": 512_000, "baseUrl": "https://example.com/\(id)",
+             "SegmentBase": ["Initialization": "0-99", "indexRange": "100-199"]]
+        }
+        let aac = audio(30280, "mp4a.40.2")
+        let dolby = audio(30250, "ec-3")
+        let flac = audio(30251, "fLaC")
+        let video = fixture["dash"]["video"].raw ?? []
+        let grouped = PlayInfo(JSON(["dash": ["video": video, "audio": [aac],
+                                             "dolby": ["type": 2, "audio": [dolby]], "flac": ["audio": flac]]]))
+        XCTAssertTrue(grouped.hasDash)
+        XCTAssertTrue(grouped.dolbyIsAtmos)
+        XCTAssertEqual(grouped.dolbyAudios.map(\.id), [30250])
+        XCTAssertEqual(grouped.flacAudio?.id, 30251)
+        let flat = PlayInfo(JSON(["dash": ["video": video, "audio": [dolby, flac]]]))
+        XCTAssertTrue(flat.hasDash)
+        XCTAssertTrue(flat.audios.isEmpty)
+        XCTAssertEqual(flat.dolbyAudios.map(\.id), [30250])
+        XCTAssertEqual(flat.flacAudio?.id, 30251)
+    }
+
     func testFrameRateFormats() {
         XCTAssertEqual(DashStream.frameRate("30000/1001"), 29.97, accuracy: 0.001)
         XCTAssertEqual(DashStream.frameRate("59.940"), 59.94, accuracy: 0.001)

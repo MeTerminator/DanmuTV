@@ -112,8 +112,9 @@ final class CastTests: XCTestCase {
     }
 
     func testDescriptionListsTheServicesTheAppNeeds() throws {
-        let xml = CastDiscovery.description(uuid: "abc", name: "DanmuTV <Living Room>")
-        for field in ["<manufacturer>Bilibili Inc.</manufacturer>", "<UDN>uuid:abc</UDN>", "DanmuTV &lt;Living Room&gt;",
+        let xml = CastDiscovery.description(uuid: "abc", name: CastDiscovery.displayName(device: "<Living Room>"))
+        for field in ["<manufacturer>Bilibili Inc.</manufacturer>", "<UDN>uuid:abc</UDN>", "<friendlyName>云视听小电视 · &lt;Living Room&gt;</friendlyName>",
+                      "<modelName>云视听小电视</modelName>",
                       CastDiscovery.nirvanaService, CastDiscovery.renderingService, CastDiscovery.connectionService,
                       "<controlURL>/AVTransport/action</controlURL>", "<SCPDURL>/dlna/NirvanaControl.xml</SCPDURL>"]
         {

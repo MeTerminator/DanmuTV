@@ -44,7 +44,7 @@ final class CastReceiver {
     }()
 
     /// The name in the phone's cast list.
-    var deviceName: String { "Danmu TV · \(UIDevice.current.name)" }
+    var deviceName: String { CastDiscovery.displayName(device: UIDevice.current.name) }
 
     var isRunning: Bool { listener != nil }
     private var retryTask: Task<Void, Never>?

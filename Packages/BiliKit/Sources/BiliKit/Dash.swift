@@ -68,6 +68,13 @@ public struct DashStream: Hashable, Sendable {
         return parts.first ?? 0
     }
 
+    var isDolbyAudio: Bool {
+        let codec = codecs.lowercased()
+        return codec.hasPrefix("ec-3") || codec.hasPrefix("ec+3") || (codec.isEmpty && id == 30250)
+    }
+
+    var isFLACAudio: Bool { codecs.lowercased().hasPrefix("flac") || (codecs.isEmpty && id == 30251) }
+
     public var isHDR: Bool { id == 125 || id == 126 }
     public var isDolbyVision: Bool { id == 126 || codecs.hasPrefix("dvh1") || codecs.hasPrefix("dvhe") }
 
@@ -106,14 +113,19 @@ public struct PlayInfo: Sendable {
     /// PGC opening/ending ranges (片头/片尾).
     public var skips: [SkipRange]
 
-    public var hasDash: Bool { !videos.isEmpty && !audios.isEmpty }
+    public var hasDash: Bool { !videos.isEmpty && (!audios.isEmpty || !dolbyAudios.isEmpty || flacAudio != nil) }
 
     public init(_ d: JSON) {
         let dash = d["dash"]
         videos = dash["video"].array.compactMap(DashStream.init)
-        audios = dash["audio"].array.compactMap(DashStream.init)
-        dolbyAudios = dash["dolby"]["audio"].array.compactMap(DashStream.init)
-        flacAudio = DashStream(dash["flac"]["audio"])
+        let audio = dash["audio"].array.compactMap(DashStream.init)
+        audios = audio.filter { !$0.isDolbyAudio && !$0.isFLACAudio }
+        let dolby = dash["dolby"]["audio"]
+        dolbyAudios = (dolby.array.compactMap(DashStream.init) + [DashStream(dolby)].compactMap { $0 }
+            + audio.filter(\.isDolbyAudio)).filter(\.isDolbyAudio)
+        let flac = dash["flac"]["audio"]
+        flacAudio = (flac.array.compactMap(DashStream.init) + [DashStream(flac)].compactMap { $0 }
+            + audio.filter(\.isFLACAudio)).filter(\.isFLACAudio).max { $0.bandwidth < $1.bandwidth }
         dolbyIsAtmos = dash["dolby"]["type"].intValue == 2
         duration = dash["duration"].double ?? Double(d["timelength"].intValue) / 1000
         let ids = d["accept_quality"].array.map(\.intValue)

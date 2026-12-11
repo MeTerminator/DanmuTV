@@ -23,6 +23,7 @@ public final class HLSSession: @unchecked Sendable {
     private var servedURLs: [String: String] = [:]
     /// Parsed init segments of HDR/DV variants (variant index -> info).
     private var initInfo: [Int: VideoInitInfo] = [:]
+    private var _audioInfo: AudioInitInfo?
     private var _lastError: String?
 
     public static let maxMirrors = 3
@@ -59,6 +60,8 @@ public final class HLSSession: @unchecked Sendable {
 
     /// Host that served each track's index, for errors and the debug panel.
     public var hosts: [String: String] { lock.withLock { _hosts } }
+    public var audioInfo: AudioInitInfo? { lock.withLock { _audioInfo } }
+    public var audioFormat: StreamAudioFormat { audioInfo?.jocComplexity != nil ? .atmos : selection.audioFormat }
     public var lastError: String? { lock.withLock { _lastError } }
 
     /// Reuse the playback index when the preview track is also in the quality ladder.
@@ -76,6 +79,7 @@ public final class HLSSession: @unchecked Sendable {
     /// Reads the init segments of HDR/DV variants so the master declares the right codec strings and
     /// VIDEO-RANGE (Dolby Vision compatibility and PQ vs HLG are only in the file, not the API).
     public func prepare() async {
+        async let audio = prepareAudio()
         for (i, v) in selection.videos.enumerated() where v.isHDR {
             for candidate in trackURLs["v\(i)"] ?? [] {
                 guard let url = URL(string: candidate), let data = try? await fetch(url, v.initRange),
@@ -84,6 +88,19 @@ public final class HLSSession: @unchecked Sendable {
                 Log.player.info("v\(i) init: \(info.sampleEntry, privacy: .public) dv=\(info.dvProfile ?? -1).\(info.dvCompatibility ?? -1) transfer=\(info.transfer ?? -1)")
                 break
             }
+        }
+        await audio
+    }
+
+    private func prepareAudio() async {
+        guard selection.audioFormat != .aac else { return }
+        for candidate in trackURLs["a"] ?? [] {
+            guard !Task.isCancelled else { return }
+            guard let url = URL(string: candidate),
+                  let data = try? await fetch(url, selection.audio.initRange),
+                  let info = MP4Init.parseAudio(data) else { continue }
+            lock.withLock { _audioInfo = info }
+            return
         }
     }
 
@@ -103,6 +120,7 @@ public final class HLSSession: @unchecked Sendable {
                            iFrameURI: "\(scheme)://play/iframe.m3u8",
                            iFrameStream: thumbnailVariant == nil ? selection.thumbnailVideo : nil,
                            startVariant: startVariant,
+                           audioInfo: audioInfo,
                            attributes: { self.attributes(variant: $0) },
                            videoURI: { "\(scheme)://play/v\($0)m\($1).m3u8" },
                            audioURI: { "\(scheme)://play/am\($0).m3u8" })

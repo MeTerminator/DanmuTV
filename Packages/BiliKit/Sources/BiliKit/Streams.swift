@@ -1,5 +1,18 @@
 import Foundation
 
+public enum StreamAudioFormat: String, CaseIterable, Sendable {
+    case atmos, dolby, lossless, aac
+
+    public var title: String {
+        switch self {
+        case .atmos: return "杜比全景声"
+        case .dolby: return "杜比音效"
+        case .lossless: return "Hi-Res 无损"
+        case .aac: return "AAC"
+        }
+    }
+}
+
 public struct StreamPreferences: Sendable {
     /// Preferred `codecid` (7 AVC, 12 HEVC, 13 AV1). Falls back when the video lacks it.
     public var preferredCodec: Int
@@ -20,10 +33,13 @@ public struct StreamPreferences: Sendable {
     public var preferLosslessAudio: Bool
     /// A quality the user picked manually; overrides adaptive selection.
     public var manualQuality: Int?
+    public var manualAudio: StreamAudioFormat?
+    public var failedAudioFormats: Set<StreamAudioFormat>
 
     public init(preferredCodec: Int = 12, supportedCodecs: Set<Int> = [7, 12], maxQuality: Int = 0, onlyHighest: Bool = false,
                 filterHighFramerate: Bool = false, allowHDR: Bool = false, allowDolbyVision: Bool = false,
-                preferDolbyAudio: Bool = true, preferLosslessAudio: Bool = false, manualQuality: Int? = nil)
+                preferDolbyAudio: Bool = true, preferLosslessAudio: Bool = false, manualQuality: Int? = nil,
+                manualAudio: StreamAudioFormat? = nil, failedAudioFormats: Set<StreamAudioFormat> = [])
     {
         self.allowDolbyVision = allowDolbyVision
         self.preferLosslessAudio = preferLosslessAudio
@@ -35,6 +51,8 @@ public struct StreamPreferences: Sendable {
         self.allowHDR = allowHDR
         self.preferDolbyAudio = preferDolbyAudio
         self.manualQuality = manualQuality
+        self.manualAudio = manualAudio
+        self.failedAudioFormats = failedAudioFormats
     }
 }
 
@@ -50,6 +68,11 @@ public struct StreamSelection: Equatable, Sendable {
         self.audio = audio
         self.audioIsAtmos = audioIsAtmos
         self.thumbnailVideo = thumbnailVideo
+    }
+
+    public var audioFormat: StreamAudioFormat {
+        if audio.isDolbyAudio { return audioIsAtmos ? .atmos : .dolby }
+        return audio.isFLACAudio ? .lossless : .aac
     }
 
     public var hasHDR: Bool { videos.contains(where: \.isHDR) }
@@ -129,13 +152,32 @@ public enum StreamSelector {
         return selection(videos, info, prefs, thumbnail: thumbnail)
     }
 
+    public static func audioFormats(_ info: PlayInfo, _ prefs: StreamPreferences) -> [StreamAudioFormat] {
+        audioChoices(info, prefs).map(\.format)
+    }
+
+    private static func audioChoices(_ info: PlayInfo, _ prefs: StreamPreferences) -> [(format: StreamAudioFormat, track: DashStream)] {
+        let dolby = info.dolbyAudios.filter(\.isDolbyAudio)
+        let atmos = dolby.filter { info.dolbyIsAtmos || $0.codecs.lowercased().hasPrefix("ec+3") }
+        let surround = info.dolbyIsAtmos ? [] : dolby.filter { !$0.codecs.lowercased().hasPrefix("ec+3") }
+        let tracks: [(StreamAudioFormat, DashStream?)] = [
+            (.atmos, prefs.preferDolbyAudio ? atmos.max { $0.bandwidth < $1.bandwidth } : nil),
+            (.dolby, prefs.preferDolbyAudio ? surround.max { $0.bandwidth < $1.bandwidth } : nil),
+            (.lossless, prefs.preferLosslessAudio ? info.flacAudio : nil),
+            (.aac, info.audios.max { $0.bandwidth < $1.bandwidth }),
+        ]
+        return tracks.compactMap { format, track in
+            guard let track, !prefs.failedAudioFormats.contains(format) else { return nil }
+            return (format, track)
+        }
+    }
+
     private static func selection(_ videos: [DashStream], _ info: PlayInfo, _ prefs: StreamPreferences,
                                   thumbnail: DashStream?) -> StreamSelection?
     {
-        let dolby = prefs.preferDolbyAudio ? info.dolbyAudios.max { $0.bandwidth < $1.bandwidth } : nil
-        let flac = prefs.preferLosslessAudio ? info.flacAudio : nil
-        guard let audio = dolby ?? flac ?? info.audios.max(by: { $0.bandwidth < $1.bandwidth }) else { return nil }
-        return StreamSelection(videos: videos, audio: audio, audioIsAtmos: dolby != nil && info.dolbyIsAtmos, thumbnailVideo: thumbnail)
+        let choices = audioChoices(info, prefs)
+        guard let audio = choices.first(where: { $0.format == prefs.manualAudio }) ?? choices.first else { return nil }
+        return StreamSelection(videos: videos, audio: audio.track, audioIsAtmos: audio.format == .atmos, thumbnailVideo: thumbnail)
     }
 }
 
@@ -169,7 +211,7 @@ public enum HLSPlaylist {
     /// The system transport bar reads thumbnails from an HLS I-frame rendition.
     public static func master(_ selection: StreamSelection, mirrors: Int = 1,
                               iFrameVariant: Int? = nil, iFrameURI: String? = nil, iFrameStream: DashStream? = nil,
-                              startVariant: Int? = nil,
+                              startVariant: Int? = nil, audioInfo: AudioInitInfo? = nil,
                               attributes: (Int) -> (codecs: String, supplemental: String?, range: String)? = { _ in nil },
                               videoURI: (_ variant: Int, _ mirror: Int) -> String,
                               audioURI: (_ mirror: Int) -> String) -> String
@@ -178,11 +220,24 @@ public enum HLSPlaylist {
         var order = Array(selection.videos.indices)
         if let s = startVariant, order.contains(s) { order.removeAll { $0 == s }; order.insert(s, at: 0) }
         let audio = selection.audio
-        let isDolby = audio.codecs.hasPrefix("ec-3")
-        let isFLAC = audio.codecs.lowercased().hasPrefix("flac")
-        let audioCodecs = isFLAC ? "fLaC" : audio.codecs
-        let (name, channels) = isDolby ? (selection.audioIsAtmos ? ("杜比全景声", "16/JOC") : ("杜比音效", "6"))
-            : (isFLAC ? ("无损", "2") : ("立体声", "2"))
+        let format: StreamAudioFormat = audioInfo?.jocComplexity != nil ? .atmos : selection.audioFormat
+        let audioCodecs: String
+        let channels: String
+        switch format {
+        case .atmos:
+            audioCodecs = "ec-3"
+            channels = "\(audioInfo?.jocComplexity ?? 16)/JOC"
+        case .dolby:
+            audioCodecs = "ec-3"
+            channels = String(audioInfo?.channels ?? 6)
+        case .lossless:
+            audioCodecs = "fLaC"
+            channels = String(audioInfo?.channels ?? 2)
+        case .aac:
+            audioCodecs = audio.codecs.isEmpty ? "mp4a.40.2" : audio.codecs
+            channels = "2"
+        }
+        let name = format == .aac ? "立体声" : format.title
         var lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"]
         for m in 0 ..< max(1, mirrors) {
             lines.append(#"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud\#(m)",NAME="\#(name)",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="\#(channels)",URI="\#(audioURI(m))""#)

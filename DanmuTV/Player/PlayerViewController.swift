@@ -28,6 +28,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private var playInfo: PlayInfo?
     /// nil = adaptive (自动).
     private var manualQuality: Int?
+    private var manualAudio: StreamAudioFormat?
     /// What failed on this page and is avoided when it reloads (see `PlaybackFallbacks`); kept with the page, so a
     /// switch that fails goes back to them too.
     private var fallbacks: PlaybackFallbacks {
@@ -233,18 +234,23 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     // MARK: Loading
 
-    private func startLoading(_ start: StartPosition) {
+    private func startLoading(_ start: StartPosition, switchingAudio: Bool = false) {
         loadTask?.cancel()
         // A reload (quality, codec) while another page is loading: "where it is now" is the old page's time. (While
         // a related video is still being looked up the target is the video playing, and its time is right.)
         var start = start
         if case .current = start, let attached = phase.attached, isSwitchingPage, attached.request.cid != request.cid { start = .resume }
-        loadTask = Task { [weak self] in await self?.load(start) }
+        loadTask = Task { [weak self] in await self?.load(start, switchingAudio: switchingAudio) }
     }
 
-    private func load(_ start: StartPosition) async {
+    private func load(_ start: StartPosition, switchingAudio: Bool) async {
         do {
-            var info = try await fetchPlayInfo()
+            var info: PlayInfo
+            if switchingAudio, let cached = playInfo {
+                info = cached
+            } else {
+                info = try await fetchPlayInfo()
+            }
             try Task.checkCancellation()
             if request.resumeLastPage, !request.isPGC {
                 request.resumeLastPage = false
@@ -316,6 +322,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                 heatMarkers = []
                 heatBar.set(nil, duration: 0)
             }
+            let stayPaused = switchingAudio && player?.timeControlStatus == .paused
             attach(item, loader: newLoader)
             applyDisplayPlan()
             applySkipMarkers(to: item)
@@ -332,7 +339,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                 await player?.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
                 try Task.checkCancellation()
             }
-            player?.play()
+            if stayPaused { player?.pause() } else { player?.play() }
             updateMenus()
             if let artwork = await artworkItem() {
                 try Task.checkCancellation()
@@ -407,9 +414,11 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                                  filterHighFramerate: settings.filterHighFramerate,
                                  allowHDR: hdrAllowed && settings.enableHDR,
                                  allowDolbyVision: hdrAllowed && settings.enableDolbyVision && AVPlayer.availableHDRModes.contains(.dolbyVision),
-                                 preferDolbyAudio: settings.enableDolbyAudio && !fallbacks.audioFailed,
-                                 preferLosslessAudio: settings.enableLosslessAudio && !fallbacks.audioFailed,
-                                 manualQuality: manualQuality)
+                                 preferDolbyAudio: settings.enableDolbyAudio,
+                                 preferLosslessAudio: settings.enableLosslessAudio,
+                                 manualQuality: manualQuality,
+                                 manualAudio: manualAudio,
+                                 failedAudioFormats: fallbacks.failedAudioFormats)
     }
 
     private func attach(_ item: AVPlayerItem, loader newLoader: DashResourceLoader?) {
@@ -845,8 +854,13 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             let hdr = StreamSelector.hdrQualityIDs(info, preferences()).sorted(by: >)
             lines.append("画质  DASH \(delivered) · 可选 HDR \(hdr) · 显示模式 \(AVPlayer.availableHDRModes.rawValue)")
         }
-        if let a = loader?.selection.audio {
-            lines.append("音频  \(a.codecs)  \(a.bandwidth / 1000) kbps\(loader?.selection.audioIsAtmos == true ? "  Atmos" : "")")
+        if let session = loader?.session {
+            let audio = session.selection.audio
+            var format = "\(session.audioFormat.title) · \(audio.bandwidth / 1000) kbps"
+            if let rate = session.audioInfo?.sampleRate, let depth = session.audioInfo?.bitDepth {
+                format += " · \(depth)-bit / \(String(format: "%g", Double(rate) / 1000)) kHz"
+            }
+            lines.append("音源  " + format)
         }
         if let event = item.accessLog()?.events.last {
             lines.append(String(format: "码率  当前档 %.1f Mbps · 实测网速 %.1f Mbps · 平均 %.1f Mbps",
@@ -877,16 +891,41 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         let codec = loader?.selection.videos.first?.codecID
         let sdrIDs = info.videos.filter { !$0.isHDR && (codec == nil || $0.codecID == codec) }.map(\.id)
         let qualityIDs = Set(sdrIDs).union(StreamSelector.hdrQualityIDs(info, preferences())).sorted(by: >)
+        let audioFormats = loader == nil ? [] : StreamSelector.audioFormats(info, preferences())
         // Rebuilding while a menu is open collapses it on tvOS: only rebuild when something changed.
         let signature = [String(describing: manualQuality), qualityIDs.description, String(loader?.selection.videos.map(\.id).description ?? ""),
                          "\(overlay.danmakuEnabled)\(overlay.danmakuArea)\(overlay.hasMask)\(overlay.maskEnabled)", subtitles.map(\.id).joined(),
-                         selectedSubtitle?.id ?? "-", "\(loopEnabled)\(mirrored)\(showsDebug)"].joined(separator: "|")
+                         selectedSubtitle?.id ?? "-", "\(loopEnabled)\(mirrored)\(showsDebug)",
+                         audioFormats.map(\.rawValue).joined(separator: ","), manualAudio?.rawValue ?? "-",
+                         loader?.session.audioFormat.rawValue ?? "-"].joined(separator: "|")
         guard signature != menuSignature else { return }
         menuSignature = signature
-        var menus: [UIMenuElement] = [qualityMenu(info, ids: qualityIDs), danmakuMenu()]
+        var menus: [UIMenuElement] = [qualityMenu(info, ids: qualityIDs)]
+        if !audioFormats.isEmpty { menus.append(audioMenu(audioFormats)) }
+        menus.append(danmakuMenu())
         if !subtitles.isEmpty { menus.append(subtitleMenu()) }
         menus.append(playbackMenu())
         transportBarCustomMenuItems = menus
+    }
+
+    private func audioMenu(_ formats: [StreamAudioFormat]) -> UIMenu {
+        let selected = manualAudio.flatMap { formats.contains($0) ? $0 : nil }
+        var choices = [UIAction(title: "自动", state: selected == nil ? .on : .off) { [weak self] _ in
+            self?.selectAudio(nil)
+        }]
+        choices += formats.map { format in
+            UIAction(title: format.title, state: selected == format ? .on : .off) { [weak self] _ in
+                self?.selectAudio(format)
+            }
+        }
+        return UIMenu(title: "音轨", subtitle: loader?.session.audioFormat.title, image: UIImage(systemName: "waveform"),
+                      options: .singleSelection, children: choices)
+    }
+
+    private func selectAudio(_ format: StreamAudioFormat?) {
+        guard !isSwitchingPage, format != manualAudio, playInfo != nil else { return }
+        manualAudio = format
+        startLoading(.current, switchingAudio: true)
     }
 
     private func qualityMenu(_ info: PlayInfo, ids: [Int]) -> UIMenu {
@@ -1275,16 +1314,20 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             let isNetwork = (400 ..< 600).contains(httpStatus) || event?.errorDomain == NSURLErrorDomain
             let failing = Self.variantAndMirror(event?.uri)
             let failedVideo = failing.flatMap { f in loader?.selection.videos.indices.contains(f.variant) == true ? loader?.selection.videos[f.variant] : nil }
-            let audioCodecs = loader?.selection.audio.codecs ?? ""
-            let audioIsSpecial = audioCodecs.hasPrefix("ec-3") || audioCodecs.lowercased().hasPrefix("flac")
-            let uriIsAudio = event?.uri.map { $0.contains("/am") } ?? false
+            let audioFormat = loader?.selection.audioFormat ?? .aac
+            let uriIsAudio = event?.uri.map { uri in
+                uri.hasPrefix("\(DashResourceLoader.scheme)://play/am")
+                    || loader?.session.candidates["a"]?.contains(uri) == true
+            } ?? false
             if !isNetwork {
                 if failedVideo?.isHDR == true || (failing == nil && loader?.selection.hasHDR == true && !uriIsAudio) {
                     fallbacks.hdrFailed = true
                     overlay.showToast("HDR 播放失败，已切换为 SDR")
-                } else if audioIsSpecial, uriIsAudio || failing == nil {
-                    fallbacks.audioFailed = true
-                    overlay.showToast("杜比/无损音频播放失败，已切换为 AAC")
+                } else if audioFormat != .aac, uriIsAudio || failing == nil {
+                    fallbacks.failedAudioFormats.insert(audioFormat)
+                    if let info = playInfo, let next = StreamSelector.audioFormats(info, preferences()).first {
+                        overlay.showToast("\(audioFormat.title)播放失败，正在切换到 \(next.title)")
+                    }
                 } else if codec != 7 {
                     fallbacks.forceAVC = true
                 }

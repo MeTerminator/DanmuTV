@@ -94,6 +94,27 @@ final class HDRSelectionTests: XCTestCase {
         XCTAssertEqual(aac.audio.codecs, "mp4a.40.2")
     }
 
+    func testAudioCanBeSelectedWithoutChangingVideoQuality() {
+        let i = info(videos: all, dolby: [a(30250, "ec-3")], atmos: true, flac: a(30251, "fLaC"))
+        var prefs = StreamPreferences(preferLosslessAudio: true, manualQuality: 80, manualAudio: .lossless)
+        XCTAssertEqual(StreamSelector.audioFormats(i, prefs), [.atmos, .lossless, .aac])
+        XCTAssertEqual(StreamSelector.select(i, prefs)?.audioFormat, .lossless)
+        XCTAssertEqual(StreamSelector.select(i, prefs)?.videos.map(\.id), [80])
+        prefs.failedAudioFormats = [.lossless]
+        XCTAssertEqual(StreamSelector.select(i, prefs)?.audioFormat, .atmos)
+        prefs.failedAudioFormats.insert(.atmos)
+        XCTAssertEqual(StreamSelector.select(i, prefs)?.audioFormat, .aac)
+    }
+
+    func testAudioOnlySpecialTracksStillAllowDashAndPlainDolbyIsNotAtmos() {
+        var i = info(videos: all, dolby: [a(30250, "ec-3")], flac: a(30251, "fLaC"))
+        i.audios = []
+        let prefs = StreamPreferences(preferLosslessAudio: true)
+        XCTAssertTrue(i.hasDash)
+        XCTAssertEqual(StreamSelector.audioFormats(i, prefs), [.dolby, .lossless])
+        XCTAssertEqual(StreamSelector.select(i, prefs)?.audioFormat, .dolby)
+    }
+
     func testMasterAttributes() {
         let s = StreamSelection(videos: [v(126, "dvh1.08.07"), v(120, "hev1.1.6.L153.90")], audio: a(30250, "ec-3"), audioIsAtmos: true)
         let master = HLSPlaylist.master(s, videoURI: { "v\($0)m\($1)" }, audioURI: { "am\($0)" })
@@ -250,6 +271,38 @@ final class MP4InitTests: XCTestCase {
         XCTAssertEqual(hlg.hls(fallbackCodecs: "x").range, "HLG", "phone-shot HDR 真彩 is often HLG")
         let sdr = try XCTUnwrap(MP4Init.parse(initSegment(entry: "avc1", children: [colr(transfer: 1)])))
         XCTAssertEqual(sdr.hls(fallbackCodecs: "avc1").range, "SDR")
+    }
+
+    private func audioSegment(_ type: String, child: Data) -> Data {
+        let entry = box(type, Data(count: 28) + child)
+        let stsd = box("stsd", Data([0, 0, 0, 0, 0, 0, 0, 1]) + entry)
+        return ["stbl", "minf", "mdia", "trak", "moov"].reduce(stsd) { box($1, $0) }
+    }
+
+    func testJOCComplexityFromAudioInitIsUsedInHLS() async throws {
+        let ec3 = audioSegment("ec-3", child: box("dec3", Data([0, 0, 0, 15, 0, 1, 12])))
+        let selected = StreamSelection(videos: [v(80, "avc1.640032", codecID: 7)], audio: a(30250, "ec-3"))
+        let session = HLSSession(selection: selected, preferOfficialCDN: false) { _, _ in ec3 }
+        await session.prepare()
+        XCTAssertEqual(session.audioInfo?.jocComplexity, 12)
+        XCTAssertEqual(session.audioInfo?.channels, 6)
+        XCTAssertEqual(session.audioFormat, .atmos)
+        let master = session.masterPlaylist(scheme: "bilihls")
+        XCTAssertTrue(master.contains(#"CHANNELS="12/JOC""#))
+        XCTAssertTrue(master.contains(#"CODECS="avc1.640032,ec-3""#))
+    }
+
+    func testFLACStreamInfoReportsSourceSampleRateAndDepth() throws {
+        var streamInfo = Data(count: 34)
+        let format = (UInt32(96_000) << 12) | (1 << 9) | (23 << 4)
+        streamInfo.replaceSubrange(10 ..< 14, with: withUnsafeBytes(of: format.bigEndian) { Data($0) })
+        let flac = audioSegment("fLaC", child: box("dfLa", Data([0, 0, 0, 0, 128, 0, 0, 34]) + streamInfo))
+        let info = try XCTUnwrap(MP4Init.parseAudio(flac))
+        XCTAssertEqual(info.sampleRate, 96_000)
+        XCTAssertEqual(info.bitDepth, 24)
+        XCTAssertEqual(info.channels, 2)
+        XCTAssertNil(info.jocComplexity)
+        XCTAssertNil(MP4Init.parseAudio(Data(flac.dropLast())))
     }
 
     func testGarbageIsRejected() {

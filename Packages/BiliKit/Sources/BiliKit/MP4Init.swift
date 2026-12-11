@@ -48,6 +48,14 @@ public struct VideoInitInfo: Equatable, Sendable {
     }
 }
 
+/// Encoded audio properties, independent of the Apple TV's output route.
+public struct AudioInitInfo: Equatable, Sendable {
+    public var channels: Int?
+    public var sampleRate: Int?
+    public var bitDepth: Int?
+    public var jocComplexity: Int?
+}
+
 public enum MP4Init {
     /// Parses the first video sample entry of an init segment (ftyp + moov).
     public static func parse(_ data: Data) -> VideoInitInfo? {
@@ -83,6 +91,56 @@ public enum MP4Init {
             }
         }
         return info
+    }
+
+    /// Reads FLAC STREAMINFO or the EC3SpecificBox from an audio-only DASH init segment.
+    public static func parseAudio(_ data: Data) -> AudioInitInfo? {
+        guard let stsd = find(path: ["moov", "trak", "mdia", "minf", "stbl", "stsd"],
+                              in: data, range: data.startIndex ..< data.endIndex),
+              stsd.count >= 8,
+              let (entry, body) = boxes(in: data, range: stsd.lowerBound + 8 ..< stsd.upperBound).first,
+              body.count >= 28
+        else { return nil }
+
+        // ISO AudioSampleEntry version 0 has 28 bytes before codec-specific child boxes.
+        let children = boxes(in: data, range: body.lowerBound + 28 ..< body.upperBound)
+        switch entry.lowercased() {
+        case "flac":
+            guard let flac = children.first(where: { $0.0 == "dfLa" })?.1, flac.count >= 22 else { return nil }
+            let header = flac.lowerBound + 4 // FullBox version and flags.
+            let length = Int(u32(data, header) & 0x00FF_FFFF)
+            guard data[header] & 0x7F == 0, length == 34, flac.count >= 8 + length else { return nil }
+            let fields = u32(data, header + 4 + 10)
+            let rate = Int(fields >> 12)
+            guard rate > 0 else { return nil }
+            return AudioInitInfo(channels: Int((fields >> 9) & 7) + 1, sampleRate: rate,
+                                 bitDepth: Int((fields >> 4) & 31) + 1)
+        case "ec-3", "ec+3":
+            guard let ec3 = children.first(where: { $0.0 == "dec3" })?.1, ec3.count >= 5 else { return nil }
+            return parseEC3(data, ec3)
+        default:
+            return nil
+        }
+    }
+
+    private static func parseEC3(_ data: Data, _ range: Range<Int>) -> AudioInitInfo? {
+        let count = Int(data[range.lowerBound + 1] & 7) + 1
+        var cursor = range.lowerBound + 2
+        var channels: Int?
+        for index in 0 ..< count {
+            guard range.upperBound - cursor >= 3 else { return nil }
+            let mode = Int((data[cursor + 1] >> 1) & 7)
+            let lfe = Int(data[cursor + 1] & 1)
+            let dependentSubstreams = (data[cursor + 2] >> 1) & 0xF
+            if index == 0, dependentSubstreams == 0 {
+                channels = [2, 1, 2, 3, 3, 4, 4, 5][mode] + lfe
+            }
+            cursor += dependentSubstreams == 0 ? 3 : 4
+        }
+        guard cursor <= range.upperBound else { return nil }
+        // The optional extension byte's low bit announces a following JOC complexity index.
+        let joc = range.upperBound - cursor >= 2 && data[cursor] & 1 != 0 ? Int(data[cursor + 1]) : 0
+        return AudioInitInfo(channels: channels, jocComplexity: joc > 0 ? joc : nil)
     }
 
     private static let containers: Set<String> = ["moov", "trak", "mdia", "minf", "stbl"]

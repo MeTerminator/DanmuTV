@@ -166,8 +166,8 @@ Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - The software is provided "as is", without warranty of any kind; see [LICENSE](LICENSE).
 - To interoperate with the official phone app's casting, Danmu TV's UPnP replies on the local network use protocol
   identifiers of the official TV app (package name, manufacturer), and some endpoints require the publicly circulated
-  signing parameters of official clients. These are for compatibility only and imply no affiliation; Danmu TV always
-  appears as "Danmu TV · …" in device lists.
+  signing parameters of official clients. These are for compatibility only and imply no affiliation; Danmu TV
+  advertises itself as "云视听小电视 · <device name>" in cast device lists.
 - If you are a rights holder and believe this project infringes your rights, please email
   [ChaosStudio599@gmail.com](mailto:ChaosStudio599@gmail.com) and we will respond promptly.
 

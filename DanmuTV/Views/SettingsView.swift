@@ -67,11 +67,11 @@ struct SettingsView: View {
                 Toggle("HDR10 / HLG", isOn: $settings.enableHDR).disabled(settings.forceSDR)
                 Toggle("杜比视界", isOn: $settings.enableDolbyVision).disabled(settings.forceSDR)
                 Toggle("杜比全景声 / 杜比音效", isOn: $settings.enableDolbyAudio)
-                Toggle("无损音频（FLAC）", isOn: $settings.enableLosslessAudio)
+                Toggle("Hi-Res 无损音频（FLAC）", isOn: $settings.enableLosslessAudio)
             } header: {
                 Text("HDR 与音频")
             } footer: {
-                Text("需要大会员及支持的电视/音响。HDR 播放失败时会自动降级为 SDR。")
+                Text("可用格式由片源和账号权限决定。播放时可在「音轨」中切换。杜比全景声和高采样率输出取决于 Apple TV 与音响配置。")
             }
 
             Section {

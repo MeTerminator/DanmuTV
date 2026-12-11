@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:DanmuTV}/Packages/BiliKit",
+            "name": "Debug BiliKitChecks (Packages/BiliKit)",
+            "target": "BiliKitChecks",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug BiliKitChecks (Packages/BiliKit)"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:DanmuTV}/Packages/BiliKit",
+            "name": "Release BiliKitChecks (Packages/BiliKit)",
+            "target": "BiliKitChecks",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release BiliKitChecks (Packages/BiliKit)"
+        }
+    ]
+}

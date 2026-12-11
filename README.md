@@ -154,7 +154,7 @@ scripts/sim.sh "danmutv://tab/recommend"   # 编译并在模拟器里静音启�
 - 软件按「原样」提供，不附带任何形式的担保，详见 [LICENSE](LICENSE)。
 - 为了与官方手机 App 的投屏协议互通，Danmu TV 在局域网的 UPnP 应答里使用了官方 TV App 的包名、厂商名等协议标识；
   部分接口需要使用社区公开流传的官方客户端签名参数。这些仅用于兼容，不代表与哔哩哔哩有任何关联；
-  设备列表中 Danmu TV 始终显示为「Danmu TV · …」。
+  设备列表中 Danmu TV 广播的名称为「云视听小电视 · 设备名」。
 - 如果你是权利人并认为本项目侵犯了你的权益，请发邮件至 [ChaosStudio599@gmail.com](mailto:ChaosStudio599@gmail.com)，我们会尽快处理。
 
 ## 致谢
