@@ -35,13 +35,27 @@ final class CastTests: RemoteTestCase {
     }
 
     private func connect() {
-        launch(settle: 6)
+        launch(settle: 6, arguments: ["-castEnabled", "YES"])
         phone = FakePhone()
         XCTAssertTrue(phone.setup(), "SETUP /projection should be accepted")
     }
 
     private func cast(_ aid: Int, cid: Int = 0, at seconds: Int) {
         phone.command("Play", ["aid": aid, "cid": cid, "epid": 0, "season_id": 0, "seekTs": seconds, "content_type": 0])
+    }
+
+    func testReceiverIdentityAndCommandCounters() {
+        connect()
+        phone.command("GetTvInfo")
+        XCTAssertTrue(phone.waitFor(timeout: 3) { frame in
+            frame.kind == 0xC0 && frame.sequence == 1 &&
+                (frame.json?["deviceName"] as? String)?.hasPrefix("我的小电视") == true &&
+                (frame.json?["deviceId"] as? String)?.hasPrefix("XY") == true &&
+                frame.json?["capability"] as? Int == 254
+        })
+        phone.command("GetPlayInfo")
+        XCTAssertTrue(phone.waitFor(timeout: 3) { $0.kind == 0xC0 && $0.sequence == 2 && $0.json?["playState"] != nil })
+        XCTAssertTrue(phone.waitFor(timeout: 3) { $0.kind == 0xE4 })
     }
 
     func testCastPlaysAtThePhonesPositionAndFollowsItsControls() {
@@ -159,7 +173,7 @@ final class CastSOAPTests: RemoteTestCase {
     }
 
     func testOfficialAppCastOverSOAP() {
-        launch(settle: 6)
+        launch(settle: 6, arguments: ["-castEnabled", "YES"])
         let description = HTTP.request("GET", "/description.xml")
         XCTAssertTrue(description.contains("NirvanaControl:3") && description.contains("RenderingControl:1"), "device description")
         XCTAssertTrue(HTTP.request("GET", "/dlna/NirvanaControl.xml").contains("<name>GetPlayInfo</name>"))
@@ -221,6 +235,7 @@ private enum HTTP {
 private final class FakePhone {
     struct Frame {
         var kind: UInt8
+        var sequence: Int
         var name: String?
         var json: [String: Any]?
     }
@@ -269,7 +284,7 @@ private final class FakePhone {
         func u32(_ d: Data) -> Int { d.reduce(0) { $0 << 8 | Int($1) } }
         while fd >= 0, let header = readExact(6) {
             let kind = header[0], count = Int(header[1])
-            var frame = Frame(kind: kind)
+            var frame = Frame(kind: kind, sequence: u32(Data(header.suffix(4))))
             if kind == 0xE0 {
                 guard readExact(1) != nil, let cl = readExact(1), readExact(Int(cl[0])) != nil,
                       let nl = readExact(1), let name = readExact(Int(nl[0])) else { return }

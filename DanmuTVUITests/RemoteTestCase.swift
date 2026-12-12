@@ -15,8 +15,8 @@ class RemoteTestCase: XCTestCase {
         app.terminate()
     }
 
-    func launch(_ deeplink: String? = nil, settle: TimeInterval = 6) {
-        app.launchArguments = ["-muted", "YES"]
+    func launch(_ deeplink: String? = nil, settle: TimeInterval = 6, arguments: [String] = []) {
+        app.launchArguments = ["-muted", "YES"] + arguments
         if let deeplink { app.launchArguments += ["-deeplink", deeplink] }
         app.launch()
         sleep(UInt32(settle))

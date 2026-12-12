@@ -102,6 +102,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private static let maxRecoveryAttempts = 2
 
     init(request: PlayRequest) {
+        manualQuality = request.castQuality
         phase = .starting(PlaybackTarget(request: request, story: nil))
         super.init(nibName: nil, bundle: nil)
     }
@@ -886,6 +887,28 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     // MARK: Menus
 
+    private(set) var castQualityInfo: Data?
+    private var castQualityIDs: [Int] = []
+
+    func castQuality(_ id: Int) {
+        if let target = castQualityIDs.first(where: { $0 <= id }) { selectQuality(target) }
+    }
+
+    private func updateCastQuality(_ info: PlayInfo, ids: [Int]) {
+        let current = loader?.selection.videos.first?.id ?? 0
+        let options: [[String: Any]] = ids.map { id in
+            let title = info.qualityName(id)
+            return ["quality": id, "displayDesc": title, "description": title,
+                    "needLogin": false, "needVip": false, "superscript": ""]
+        }
+        castQualityIDs = ids
+        let payload: [String: Any] = ["curQn": current, "userDesireQn": current, "supportQnList": options]
+        let data = try? JSONSerialization.data(withJSONObject: payload, options: .sortedKeys)
+        guard data != castQualityInfo else { return }
+        castQualityInfo = data
+        if let data, CastReceiver.shared.player === self { CastReceiver.shared.qualityChanged(data) }
+    }
+
     private func updateMenus() {
         guard let info = playInfo else { return }
         let codec = loader?.selection.videos.first?.codecID
@@ -900,6 +923,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                          loader?.session.audioFormat.rawValue ?? "-"].joined(separator: "|")
         guard signature != menuSignature else { return }
         menuSignature = signature
+        updateCastQuality(info, ids: qualityIDs)
         var menus: [UIMenuElement] = [qualityMenu(info, ids: qualityIDs)]
         if !audioFormats.isEmpty { menus.append(audioMenu(audioFormats)) }
         menus.append(danmakuMenu())
@@ -1439,8 +1463,13 @@ extension PlayerViewController: CastControllable {
     }
 
     func castSetSpeed(_ rate: Double) {
-        guard let speed = speeds.first(where: { abs(Double($0.rate) - rate) < 0.01 }) else { return }
-        selectSpeed(speed)
+        guard rate.isFinite, (0.25 ... 4).contains(rate) else { return }
+        if let speed = speeds.first(where: { abs(Double($0.rate) - rate) < 0.01 }) {
+            selectSpeed(speed)
+        } else if let player {
+            player.defaultRate = Float(rate)
+            if player.rate > 0 { player.rate = Float(rate) }
+        }
     }
 
     func castStatus() -> CastStatus {

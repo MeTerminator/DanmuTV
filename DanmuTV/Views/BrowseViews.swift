@@ -130,27 +130,196 @@ final class RankingBox {
 /// 动态: new videos from followed uploaders.
 struct DynamicView: View {
     @Environment(AccountStore.self) private var accounts
-    @State private var cursor = OffsetCursor()
-
     var body: some View {
-        if accounts.isLoggedIn {
-            let cursor = cursor
-            VideoGrid(autoRefresh: true, emptyMessage: "关注的 UP 主还没有新投稿", fetch: { page in
-                let gen = cursor.begin(page: page)
-                let result = try await API.dynamicVideos(offset: cursor.offset(for: page))
-                cursor.commit(page: page, generation: gen, offset: result.offset)
-                return (result.items, result.hasMore)
-            }, header: {
-                VStack(alignment: .leading, spacing: 0) {
-                    PageTitle(title: "动态", subtitle: "关注的 UP 主的最新投稿")
-                    // 动态: followed uploaders who are live right now come first.
-                    FollowingLiveShelf()
-                }
-            })
-            .id(accounts.currentID)
+        if let account = accounts.current {
+            DynamicBrowser(mid: account.mid).id(account.mid)
         } else {
             LoginPrompt(message: "登录后查看关注的 UP 主动态")
         }
+    }
+}
+
+/// Keep the server's avatar order, then append any follows missing from the quick list.
+@MainActor
+@Observable
+private final class DynamicUsers {
+    let mid: Int
+    private(set) var items: [UserItem] = []
+    private(set) var loading = false
+    private(set) var failed = false
+    private var seen = Set<Int>()
+    private enum Source {
+        case avatars(String), all, web(Int)
+    }
+
+    private var next: Source?
+    private var generation = 0
+
+    init(mid: Int) { self.mid = mid }
+
+    func reset(_ page: API.DynamicPage?) async {
+        generation += 1
+        loading = false
+        failed = false
+        seen = []
+        items = (page?.users ?? []).filter { seen.insert($0.mid).inserted }
+        if let page {
+            next = page.moreUsers ? .avatars(page.userOffset) : .all
+        } else {
+            next = .web(1)
+        }
+        if items.isEmpty { await loadMore() }
+    }
+
+    private func fetch(_ source: Source) async throws -> ([UserItem], Source?) {
+        switch source {
+        case let .avatars(offset):
+            let result = try await API.moreDynamicUsers(mid: mid, offset: offset)
+            return (result.users, result.hasMore ? .avatars(result.offset) : .all)
+        case .all:
+            let users = try await API.allDynamicUsers(mid: mid)
+            return (users, users.isEmpty ? .web(1) : nil)
+        case let .web(page):
+            let result = try await API.followings(mid: mid, page: page)
+            return (result.items, result.hasMore ? .web(page + 1) : nil)
+        }
+    }
+
+    func loadMore() async {
+        guard !loading, next != nil else { return }
+        let current = generation
+        loading = true
+        failed = false
+        defer { if current == generation { loading = false } }
+        while let source = next {
+            do {
+                try Task.checkCancellation()
+                let (batch, following) = try await fetch(source)
+                guard generation == current else { return }
+                next = following
+                let added = batch.filter { seen.insert($0.mid).inserted }
+                if !added.isEmpty {
+                    items.append(contentsOf: added)
+                    return
+                }
+            } catch {
+                guard generation == current, !BiliClient.isCancellation(error) else { return }
+                switch source {
+                case .avatars: next = .all
+                case .all: next = .web(1)
+                case .web:
+                    failed = true
+                    return
+                }
+            }
+        }
+    }
+}
+
+private struct DynamicBrowser: View {
+    @State private var users: DynamicUsers
+    @State private var selected: UserItem?
+
+    init(mid: Int) {
+        _users = State(initialValue: DynamicUsers(mid: mid))
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            ScrollView {
+                LazyVStack(spacing: 16) {
+                    row(nil)
+                    ForEach(users.items) { user in
+                        row(user).onAppear {
+                            if users.items.last?.mid == user.mid, !users.failed {
+                                Task { await users.loadMore() }
+                            }
+                        }
+                    }
+                    if users.failed {
+                        Button("重试加载关注列表") { Task { await users.loadMore() } }
+                    } else if users.loading {
+                        ProgressView()
+                    }
+                }
+                .padding(24)
+            }
+            .frame(width: 360)
+            .focusSection()
+
+            DynamicFeed(user: selected, users: users)
+                .id(selected?.mid)
+                .focusSection()
+        }
+    }
+
+    private func row(_ user: UserItem?) -> some View {
+        Button { selected = user } label: {
+            HStack(spacing: 14) {
+                if let user {
+                    Avatar(url: user.face, size: 50)
+                } else {
+                    Image(systemName: "square.grid.2x2.fill").frame(width: 50)
+                }
+                Text(user?.name ?? "全部动态").font(.system(size: 28)).lineLimit(1)
+                Spacer(minLength: 0)
+                if selected?.mid == user?.mid {
+                    Image(systemName: "checkmark").foregroundStyle(Theme.accent)
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+/// Each grid keeps one pagination protocol until its next refresh.
+@MainActor
+private final class DynamicCursor {
+    private var offset = ""
+    private var web = false
+    private var generation = 0
+
+    func fetch(page: Int, host: Int?, users: DynamicUsers) async throws -> (items: [VideoItem], hasMore: Bool) {
+        if page == 1 { generation += 1 }
+        let current = generation
+        if page == 1 || !web {
+            do {
+                let result = try await API.dynamicVideoPage(mid: users.mid, hostMid: host, page: page, offset: page == 1 ? "" : offset)
+                try Task.checkCancellation()
+                guard current == generation else { throw CancellationError() }
+                web = false
+                offset = result.offset
+                if host == nil, page == 1 { await users.reset(result) }
+                return (result.items, result.hasMore)
+            } catch {
+                guard page == 1, current == generation, !BiliClient.isCancellation(error) else { throw error }
+                if host == nil { await users.reset(nil) }
+            }
+        }
+        try Task.checkCancellation()
+        let result = try await API.dynamicVideos(offset: page == 1 ? "" : offset, hostMid: host, page: page)
+        guard current == generation else { throw CancellationError() }
+        web = true
+        offset = result.offset
+        return (result.items, result.hasMore)
+    }
+}
+
+private struct DynamicFeed: View {
+    let user: UserItem?
+    let users: DynamicUsers
+    @State private var cursor = DynamicCursor()
+
+    var body: some View {
+        let cursor = cursor
+        PagedGrid(columns: 3, autoRefresh: true, emptyMessage: "暂无视频动态", fetch: { page in
+            try await cursor.fetch(page: page, host: user?.mid, users: users)
+        }, header: {
+            VStack(alignment: .leading, spacing: 0) {
+                PageTitle(title: user?.name ?? "全部动态", subtitle: user == nil ? "关注的 UP 主的视频" : "视频动态")
+                if user == nil { FollowingLiveShelf() }
+            }
+        }) { VideoCard(item: $0) }
     }
 }
 

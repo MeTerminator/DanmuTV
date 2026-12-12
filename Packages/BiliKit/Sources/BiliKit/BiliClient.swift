@@ -191,7 +191,15 @@ public final class BiliClient: @unchecked Sendable {
 
     private func decorate(_ request: inout URLRequest, anonymous: Bool, as override: Account? = nil) {
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        if let url = request.url, url.path.hasPrefix("/x/polymer/web-dynamic/v1/feed/") {
+            let mid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "host_mid" }?.value
+            let origin = mid == nil ? "https://t.bilibili.com" : "https://space.bilibili.com"
+            let page = mid.map { "\(origin)/\($0)/dynamic" } ?? "\(origin)/"
+            request.setValue(page, forHTTPHeaderField: "Referer")
+            request.setValue(origin, forHTTPHeaderField: "Origin")
+        } else {
+            request.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        }
         guard Self.sendsCookies(to: request.url) else { return }
         let cookie = cookieHeader(anonymous: anonymous, as: override)
         if !cookie.isEmpty { request.setValue(cookie, forHTTPHeaderField: "Cookie") }

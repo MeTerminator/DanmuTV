@@ -383,13 +383,28 @@ extension API {
     // Feed / history / lists
 
     /// 动态: videos from followed uploaders. Pass the returned offset for the next page.
-    public static func dynamicVideos(offset: String) async throws -> (items: [VideoItem], offset: String, hasMore: Bool) {
-        let d = try await client.get("https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all",
-                                     ["type": "video", "offset": offset, "timezone_offset": "-480", "features": "itemOpusStyle"])["data"]
+    public static func dynamicVideos(offset: String, hostMid: Int? = nil, page: Int = 1) async throws -> (items: [VideoItem], offset: String, hasMore: Bool) {
+        let feed = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/"
+        let d: JSON
+        if let hostMid {
+            var params = spaceParameters
+            params["host_mid"] = String(hostMid)
+            params["platform"] = "web"
+            params["web_location"] = "333.1387"
+            params["features"] = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,forwardListHidden,decorationCard,commentsNewVersion,onlyfansAssetsV2,ugcDelete,onlyfansQaCard"
+            if !offset.isEmpty { params["offset"] = offset }
+            d = try await client.get(feed + "space", params, sign: .wbi)["data"]
+        } else {
+            d = try await client.get(feed + "all", [
+                "type": "video", "offset": offset, "page": String(page), "timezone_offset": "-480",
+                "platform": "web", "web_location": "333.1365",
+                "features": "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete",
+            ])["data"]
+        }
         let items: [VideoItem] = d["items"].array.compactMap { item in
             let modules = item["modules"]
             let archive = modules["module_dynamic"]["major"]["archive"]
-            guard archive.exists else { return nil }
+            guard !archive["bvid"].stringValue.isEmpty else { return nil }
             var v = VideoItem(archive: archive)
             let author = modules["module_author"]
             v.ownerMid = author["mid"].intValue
@@ -398,10 +413,12 @@ extension API {
             v.pubdate = author["pub_ts"].intValue
             v.duration = BiliText.duration(archive["duration_text"])
             v.views = BiliText.count(archive["stat"]["play"].stringValue)
-            v.badge = ""
+            let badge = archive["badge"]["text"].stringValue
+            v.badge = badge == "投稿视频" ? "" : badge
             return v
         }
-        return (items, d["offset"].stringValue, d["has_more"].bool)
+        let next = d["offset"].stringValue
+        return (items, next, d["has_more"].bool && !next.isEmpty && next != offset)
     }
 
     public struct HistoryCursor: Sendable {
@@ -519,13 +536,19 @@ extension API {
         public var title: String { self == .latest ? "最新发布" : "最多播放" }
     }
 
+    private static let spaceParameters = [
+        "dm_img_list": "[]", "dm_img_str": "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ",
+        "dm_cover_img_str": "QU5HTEUgKEludGVsLCBJbnRlbChSKSBVSEQgR3JhcGhpY3MgNjIwIERpcmVjdDNEMTEgdnNfNV8wIHBzXzVfMCwgRDNEMTEp",
+    ]
+
     /// 投稿 list. `dm_img_*` are the browser fingerprint fields the space API wants to avoid -352.
     public static func userVideos(mid: Int, order: UserVideoOrder, page: Int) async throws -> (items: [VideoItem], hasMore: Bool) {
-        let d = try await client.get("https://api.bilibili.com/x/space/wbi/arc/search",
-                                     ["mid": String(mid), "order": order.rawValue, "pn": String(page), "ps": "30",
-                                      "dm_img_list": "[]", "dm_img_str": "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ",
-                                      "dm_cover_img_str": "QU5HTEUgKEludGVsLCBJbnRlbChSKSBVSEQgR3JhcGhpY3MgNjIwIERpcmVjdDNEMTEgdnNfNV8wIHBzXzVfMCwgRDNEMTEp"],
-                                     sign: .wbi)["data"]
+        var params = spaceParameters
+        params["mid"] = String(mid)
+        params["order"] = order.rawValue
+        params["pn"] = String(page)
+        params["ps"] = "30"
+        let d = try await client.get("https://api.bilibili.com/x/space/wbi/arc/search", params, sign: .wbi)["data"]
         let items = d["list"]["vlist"].array.map(VideoItem.init(archive:))
         return (items, page * 30 < d["page"]["count"].intValue)
     }

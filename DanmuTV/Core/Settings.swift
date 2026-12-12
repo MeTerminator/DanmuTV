@@ -76,6 +76,7 @@ final class AppSettings {
     /// 播完自动播放相关推荐 (after a video's last part).
     var autoPlayRelated: Bool { didSet { defaults.set(autoPlayRelated, forKey: "autoPlayRelated") } }
     /// 投屏: show up in the official app's cast list while DanmuTV is open.
+    var castName: String { didSet { defaults.set(castName, forKey: "castName") } }
     var castEnabled: Bool { didSet { defaults.set(castEnabled, forKey: "castEnabled") } }
     /// 番剧自动跳过片头片尾.
     var autoSkipOPED: Bool { didSet { defaults.set(autoSkipOPED, forKey: "autoSkipOPED") } }
@@ -150,7 +151,7 @@ final class AppSettings {
             "cdnStrategy": CDNStrategy.none.rawValue,
             "autoPlayNext": true,
             "autoPlayRelated": true,
-            "castEnabled": true,
+            "castEnabled": false,
             "resumePlayback": true,
             "autoSkipOPED": true,
             "showSubtitles": true,
@@ -200,6 +201,7 @@ final class AppSettings {
         cdnStrategy = CDNStrategy(rawValue: defaults.string(forKey: "cdnStrategy") ?? "") ?? .none
         autoPlayNext = defaults.bool(forKey: "autoPlayNext")
         autoPlayRelated = defaults.bool(forKey: "autoPlayRelated")
+        castName = defaults.string(forKey: "castName") ?? ""
         castEnabled = defaults.bool(forKey: "castEnabled")
         resumePlayback = defaults.bool(forKey: "resumePlayback")
         autoSkipOPED = defaults.bool(forKey: "autoSkipOPED")

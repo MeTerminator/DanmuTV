@@ -34,6 +34,7 @@ struct PlayRequest {
     var pgcResume: (epID: Int, time: Double)?
     /// 投屏: where the phone was; overrides history for the first page played.
     var startAt: Double?
+    var castQuality: Int?
 
     init(detail: VideoDetail, pageIndex: Int, resumeLastPage: Bool = false) {
         // The pagelist fallback has no aid; history reporting needs it.
@@ -115,30 +116,32 @@ enum PlayerLauncher {
     }
 
     /// 投屏: the part (cid) the phone was on, from where it was.
-    static func playCast(aid: Int, cid: Int, startAt: Double) {
+    static func playCast(aid: Int, cid: Int, startAt: Double, quality: Int? = nil) {
         start(latestWins: true) {
             let detail = try await API.videoDetail(aid: aid)
             if detail.redirectEpID > 0 {
-                try await startSeason(seasonID: nil, epID: detail.redirectEpID, startAt: startAt)
+                try await startSeason(seasonID: nil, epID: detail.redirectEpID, startAt: startAt, quality: quality)
                 return
             }
             let page = detail.pages.firstIndex { $0.cid == cid }
             var request = PlayRequest(detail: detail, pageIndex: page ?? 0, resumeLastPage: page == nil)
             if startAt > 0 { request.startAt = startAt }
+            request.castQuality = quality
             play(request)
         }
     }
 
     /// 投屏: a 番剧 episode, from where the phone was.
-    static func playCast(seasonID: Int?, epID: Int, startAt: Double) {
-        start(latestWins: true) { try await startSeason(seasonID: seasonID, epID: epID, startAt: startAt) }
+    static func playCast(seasonID: Int?, epID: Int, startAt: Double, quality: Int? = nil) {
+        start(latestWins: true) { try await startSeason(seasonID: seasonID, epID: epID, startAt: startAt, quality: quality) }
     }
 
-    private static func startSeason(seasonID: Int?, epID: Int?, startAt: Double = 0) async throws {
+    private static func startSeason(seasonID: Int?, epID: Int?, startAt: Double = 0, quality: Int? = nil) async throws {
         let season = try await API.season(seasonID: seasonID, epID: epID)
         guard !season.episodes.isEmpty else { return showError("这部剧集还没有可以播放的内容") }
         var request = PlayRequest(season: season, episodes: season.episodes, index: season.targetIndex(opened: epID))
         if startAt > 0 { request.startAt = startAt }
+        request.castQuality = quality
         play(request)
     }
 

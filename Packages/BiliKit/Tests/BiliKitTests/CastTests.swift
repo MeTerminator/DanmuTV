@@ -108,15 +108,16 @@ final class CastTests: XCTestCase {
         XCTAssertTrue(text.hasPrefix("HTTP/1.1 200 OK\r\n"))
         XCTAssertTrue(text.contains("\r\nUSN: uuid:XYABC::urn:schemas-upnp-org:device:MediaRenderer:1\r\n"))
         XCTAssertTrue(text.contains("\r\nLOCATION: http://10.0.0.2:9958/description.xml\r\n"))
+        XCTAssertTrue(text.contains("BOOTID.UPNP.ORG: 1\r\nCONFIGID.UPNP.ORG: 1\r\n"))
         XCTAssertTrue(text.hasSuffix("\r\n\r\n"))
     }
 
     func testDescriptionListsTheServicesTheAppNeeds() throws {
-        let xml = CastDiscovery.description(uuid: "abc", name: CastDiscovery.displayName(device: "<Living Room>"))
-        for field in ["<manufacturer>Bilibili Inc.</manufacturer>", "<UDN>uuid:abc</UDN>", "<friendlyName>云视听小电视 · &lt;Living Room&gt;</friendlyName>",
-                      "<modelName>云视听小电视</modelName>",
+        let xml = CastDiscovery.description(uuid: "abc", name: CastDiscovery.displayName(device: "<Living>"))
+        for field in ["<manufacturer>Bilibili Inc.</manufacturer>", "<UDN>uuid:abc</UDN>", "<friendlyName>我的小电视&lt;Living&gt;</friendlyName>",
+                      "<modelName>DanmuTV</modelName>", "<X_brandName>DanmuTV</X_brandName>",
                       CastDiscovery.nirvanaService, CastDiscovery.renderingService, CastDiscovery.connectionService,
-                      "<controlURL>/AVTransport/action</controlURL>", "<SCPDURL>/dlna/NirvanaControl.xml</SCPDURL>"]
+                      "<controlURL>AVTransport/action</controlURL>", "<SCPDURL>dlna/NirvanaControl.xml</SCPDURL>"]
         {
             XCTAssertTrue(xml.contains(field), field)
         }
@@ -125,6 +126,7 @@ final class CastTests: XCTestCase {
         for name in ["AVTransport", "RenderingControl", "ConnectionManager", "NirvanaControl"] {
             let scpd = try XCTUnwrap(CastDiscovery.serviceDescription(named: name))
             XCTAssertNotNil(try XMLDocument(xmlString: scpd), name)
+            XCTAssertNotNil(try XMLDocument(xmlString: CastDiscovery.projectionServiceDescription(named: name)), name)
         }
         #endif
         XCTAssertTrue(CastDiscovery.serviceDescription(named: "NirvanaControl")!.contains("<name>PackageName</name><direction>out</direction>"))
@@ -132,7 +134,14 @@ final class CastTests: XCTestCase {
     }
 
     func testDeviceID() {
-        XCTAssertNotNil(UUID(uuidString: CastDiscovery.makeDeviceID()))
+        let id = CastDiscovery.makeDeviceID()
+        XCTAssertTrue(CastDiscovery.validDeviceID(id))
+        XCTAssertFalse(CastDiscovery.validDeviceID(UUID().uuidString))
+        XCTAssertEqual(CastDiscovery.displayName(device: " 我的小电视--客厅 "), "我的小电视客厅")
+        let xml = CastDiscovery.description(uuid: id, name: "")
+        XCTAssertTrue(xml.contains("<modelName>DanmuTV</modelName>"))
+        XCTAssertTrue(xml.contains("<friendlyName>我的小电视</friendlyName>"))
+        XCTAssertTrue(xml.contains("<capability>254</capability>"))
     }
 
     // MARK: HTTP
@@ -151,6 +160,7 @@ final class CastTests: XCTestCase {
     func testSetupRequest() throws {
         let raw = Data("SETUP /projection NVA/1.0\r\nSession: deadbeef\r\nNvaVersion: 1\r\n\r\n".utf8) + NVA.encode(.ping(seq: 1))
         let parsed = try CastHTTPRequest.parse(raw)
+        XCTAssertEqual(parsed?.request.isNVA, true)
         XCTAssertEqual(parsed?.request.method, "SETUP")
         XCTAssertEqual(parsed?.request.headers["session"], "deadbeef")
         XCTAssertEqual(raw.count - (parsed?.length ?? 0), 6, "the frame after the head is left for the decoder")
@@ -195,7 +205,7 @@ final class CastTests: XCTestCase {
         </u:SetAVTransportURI></s:Body></s:Envelope>
         """
         let content = try XCTUnwrap(DLNAContent.parse(setURIBody: body))
-        XCTAssertEqual(content.request, CastRequest(content: .video(aid: 117_410_329_855_933, cid: 42_594_076_299), startAt: 40))
+        XCTAssertEqual(content.request, CastRequest(content: .video(aid: 117_410_329_855_933, cid: 42_594_076_299), startAt: 40, desiredQuality: 80))
         XCTAssertEqual(content.title, "测试视频")
         XCTAssertNil(content.mediaURL)
     }

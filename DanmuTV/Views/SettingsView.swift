@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(AccountStore.self) private var accounts
+    @State private var castName = AppSettings.shared.castName
     @State private var confirmClear = false
     @State private var pendingRemoval: Account?
 
@@ -41,6 +42,13 @@ struct SettingsView: View {
             Section {
                 Toggle("允许手机投屏", isOn: $settings.castEnabled)
                     .onChange(of: settings.castEnabled) { CastReceiver.shared.settingChanged() }
+                TextField("投屏设备名（默认我的小电视）", text: $castName)
+                    .onSubmit {
+                        castName = CastDiscovery.normalizedName(castName)
+                        guard settings.castName != castName else { return }
+                        settings.castName = castName
+                        CastReceiver.shared.nameChanged()
+                    }
             } header: {
                 Text("投屏")
             } footer: {

@@ -151,8 +151,10 @@ public struct CastRequest: Equatable, Sendable {
     public var content: Content
     /// Where the phone was (seconds).
     public var startAt: Double
+    public var desiredQuality: Int?
 
-    public init(content: Content, startAt: Double = 0) {
+    public init(content: Content, startAt: Double = 0, desiredQuality: Int? = nil) {
+        self.desiredQuality = desiredQuality
         self.content = content
         self.startAt = startAt
     }
@@ -179,17 +181,18 @@ public struct CastRequest: Equatable, Sendable {
         func first(_ keys: String...) -> Int { keys.lazy.compactMap { json[$0].int }.first { $0 > 0 } ?? 0 }
         let seek = json["seekTs"].double ?? json["sk"].double ?? 0
         let startAt = seek.isFinite && seek > 0 && seek < 1e9 ? seek : 0
+        let qn = first("userDesireQn", "desire_qn")
         let roomID = first("roomId", "room_id")
         if roomID > 0 {
             return CastRequest(content: .live(roomID: roomID))
         }
         let epID = first("epid", "epId", "ep_id", "eid")
         if epID > 0 {
-            return CastRequest(content: .episode(epID: epID, seasonID: first("season_id", "seasonId", "sid")), startAt: startAt)
+            return CastRequest(content: .episode(epID: epID, seasonID: first("season_id", "seasonId", "sid")), startAt: startAt, desiredQuality: qn > 0 ? qn : nil)
         }
         let aid = json["aid"].intValue
         guard aid > 0 else { return nil }
-        return CastRequest(content: .video(aid: aid, cid: json["cid"].intValue), startAt: startAt)
+        return CastRequest(content: .video(aid: aid, cid: json["cid"].intValue), startAt: startAt, desiredQuality: qn > 0 ? qn : nil)
     }
 }
 
@@ -199,15 +202,29 @@ public struct CastRequest: Equatable, Sendable {
 public enum CastInterop {
     /// UPnP `manufacturer` of Bilibili TV receivers.
     public static let manufacturer = "Bilibili Inc."
-    public static let manufacturerURL = "https://www.bilibili.com/"
+    public static let manufacturerURL = "https://bilibili.com/"
     /// NirvanaControl GetAppInfo `PackageName`: the official TV app's package.
     public static let packageName = "com.xiaodianshi.tv.yst"
 }
 
 public enum CastDiscovery {
-    public static let modelName = "云视听小电视"
+    public static let defaultName = "我的小电视"
+    public static let capability = 254
 
-    public static func displayName(device: String) -> String { "\(modelName) · \(device)" }
+    public static func normalizedName(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "[-_—·]{2,}", with: "-", options: .regularExpression)
+        return String(clean.prefix(64))
+    }
+
+    private static func suffix(_ raw: String) -> String {
+        var name = normalizedName(raw)
+        if name.hasPrefix(defaultName) { name.removeFirst(defaultName.count) }
+        return String(name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .drop(while: { "-_ —·".contains($0) }).prefix(12))
+    }
+
+    public static func displayName(device: String) -> String { defaultName + suffix(device) }
 
     public static let multicastHost = "239.255.255.250"
     public static let multicastPort: UInt16 = 1900
@@ -219,11 +236,16 @@ public enum CastDiscovery {
     public static let renderingService = "urn:schemas-upnp-org:service:RenderingControl:1"
     public static let connectionService = "urn:schemas-upnp-org:service:ConnectionManager:1"
     /// Announced (and answered to searches) in this order.
-    public static let targets = ["upnp:rootdevice", deviceType, transportService, renderingService, connectionService, nirvanaService]
+    public static let targets = ["upnp:rootdevice", deviceType, renderingService, connectionService, transportService, nirvanaService]
 
-    /// A device id (a standard UUID, as current receivers use).
+    private static let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+    public static func validDeviceID(_ id: String) -> Bool {
+        id.count == 37 && id.hasPrefix("XY") && id.dropFirst(2).allSatisfy { alphabet.contains($0) }
+    }
+
     public static func makeDeviceID() -> String {
-        UUID().uuidString.lowercased()
+        "XY" + String((0 ..< 35).map { _ in alphabet.randomElement()! })
     }
 
     /// Each service's type, path name (`/dlna/<name>.xml`, `/<name>/action`) and service id.
@@ -244,11 +266,11 @@ public enum CastDiscovery {
         guard lines.first?.uppercased().hasPrefix("M-SEARCH") == true,
               let st = header("ST", in: lines)
         else { return [] }
-        if st == "ssdp:all" { return targets }
+        if st.lowercased() == "ssdp:all" { return targets }
         return targets.filter { $0.caseInsensitiveCompare(st) == .orderedSame }
     }
 
-    public static func searchResponse(target: String, uuid: String, location: String, date: Date = Date()) -> String {
+    public static func searchResponse(target: String, uuid: String, location: String, bootID: Int = 1, date: Date = Date()) -> String {
         lines([
             "HTTP/1.1 200 OK",
             "CACHE-CONTROL: max-age=1800",
@@ -258,10 +280,12 @@ public enum CastDiscovery {
             "SERVER: \(server)",
             "ST: \(target)",
             "USN: \(usn(uuid, target: target))",
+            "BOOTID.UPNP.ORG: \(bootID)",
+            "CONFIGID.UPNP.ORG: \(bootID)",
         ])
     }
 
-    public static func notify(target: String, uuid: String, location: String, alive: Bool = true) -> String {
+    public static func notify(target: String, uuid: String, location: String, bootID: Int = 1, alive: Bool = true) -> String {
         lines([
             "NOTIFY * HTTP/1.1",
             "HOST: \(multicastHost):\(multicastPort)",
@@ -271,31 +295,42 @@ public enum CastDiscovery {
             "NTS: \(alive ? "ssdp:alive" : "ssdp:byebye")",
             "SERVER: \(server)",
             "USN: \(usn(uuid, target: target))",
+            "BOOTID.UPNP.ORG: \(bootID)",
+            "CONFIGID.UPNP.ORG: \(bootID)",
         ])
     }
 
     /// The device description: a MediaRenderer (with the `CastInterop` manufacturer) with the three standard services and
     /// NirvanaControl, which together make the official app send `bilibili://projection` with the video's identity.
-    public static func description(uuid: String, name: String) -> String {
+    public static func description(uuid: String, name: String, baseURL: String = "http://127.0.0.1:9958/") -> String {
+        let suffix = suffix(name)
+        let model = "DanmuTV"
         let list = services.map { s in
             "<service><serviceType>\(s.type)</serviceType><serviceId>\(s.id)</serviceId>"
-                + "<SCPDURL>/dlna/\(s.name).xml</SCPDURL><controlURL>/\(s.name)/action</controlURL>"
-                + "<eventSubURL>/\(s.name)/event</eventSubURL></service>"
+                + "<controlURL>\(s.name)/action</controlURL><eventSubURL>\(s.name)/event</eventSubURL>"
+                + "<SCPDURL>dlna/\(s.name).xml</SCPDURL></service>"
         }.joined()
         return """
         <?xml version="1.0" encoding="utf-8"?>
-        <root xmlns="urn:schemas-upnp-org:device-1-0">
+        <root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0">
         <specVersion><major>1</major><minor>0</minor></specVersion>
         <device>
         <deviceType>\(deviceType)</deviceType>
-        <friendlyName>\(xmlEscaped(name))</friendlyName>
+        <friendlyName>\(xmlEscaped(defaultName + suffix))</friendlyName>
         <manufacturer>\(CastInterop.manufacturer)</manufacturer>
         <manufacturerURL>\(CastInterop.manufacturerURL)</manufacturerURL>
-        <modelDescription>\(modelName)</modelDescription>
-        <modelName>\(modelName)</modelName>
-        <modelNumber>1</modelNumber>
+        <modelDescription>云视听小电视</modelDescription>
+        <modelName>\(model)</modelName>
+        <modelNumber>\(uuid.dropFirst(14).prefix(4))</modelNumber>
+        <modelURL>https://app.bilibili.com/</modelURL>
+        <serialNumber>\(uuid.dropFirst(2).prefix(12))</serialNumber>
         <UDN>uuid:\(uuid)</UDN>
+        <X_brandName>\(model)</X_brandName>
+        <hostVersion>25</hostVersion><ottVersion>106400</ottVersion>
+        <channelName>master</channelName><capability>\(capability)</capability>
+        <dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC><dlna:X_DLNACAP>playcontainer-1-0</dlna:X_DLNACAP>
         <serviceList>\(list)</serviceList>
+        <presentationURL>\(xmlEscaped(baseURL))</presentationURL>
         </device>
         </root>
         """
@@ -307,6 +342,29 @@ public enum CastDiscovery {
         "http-get:*:video/quicktime:*", "http-get:*:application/vnd.apple.mpegurl:*", "http-get:*:application/x-mpegURL:*",
         "http-get:*:audio/mpeg:*", "http-get:*:audio/mp4:*",
     ].joined(separator: ",")
+
+    /// MyTVB's versioned discovery path advertises a compact SCPD. Legacy DLNA clients
+    /// requesting /dlna directly still get the full argument descriptions below.
+    public static func projectionServiceDescription(named name: String) -> String {
+        let actions: [String]
+        switch name {
+        case "NirvanaControl":
+            actions = ["GetAppInfo", "LoginWithCode", "PrepareForMirrorProjection", "SetDanmakuSwitch",
+                       "AppendDanmaku", "GetPlayInfo", "GetAccountInfo", "SwitchQuality"]
+        case "AVTransport":
+            actions = ["SetAVTransportURI", "Play", "Pause", "Stop", "Seek", "GetTransportInfo"]
+        case "RenderingControl":
+            actions = ["GetVolume", "SetVolume", "GetMute", "SetMute"]
+        default:
+            actions = ["GetProtocolInfo"]
+        }
+        let list = actions.map { "<action><name>\($0)</name><argumentList></argumentList></action>" }.joined()
+        return """
+        <?xml version="1.0" encoding="utf-8"?>
+        <scpd xmlns="urn:schemas-upnp-org:service-1-0"><specVersion><major>1</major><minor>0</minor></specVersion>\
+        <actionList>\(list)</actionList><serviceStateTable></serviceStateTable></scpd>
+        """
+    }
 
     /// Service descriptions with argument lists (NirvanaControl's is what marks a Bilibili receiver).
     public static func serviceDescription(named name: String) -> String? {
@@ -381,9 +439,10 @@ public enum CastDiscovery {
 
     private static func xmlEscaped(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&apos;")
     }
 
-    static func httpDate(_ date: Date) -> String {
+    public static func httpDate(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "GMT")
@@ -395,6 +454,7 @@ public enum CastDiscovery {
 /// The text part of the cast connection: plain HTTP for the descriptions, and the `SETUP` that turns the
 /// connection into an NVA frame stream.
 public struct CastHTTPRequest: Equatable, Sendable {
+    public var isNVA = false
     public var method: String
     public var path: String
     public var headers: [String: String]
@@ -432,7 +492,8 @@ public struct CastHTTPRequest: Equatable, Sendable {
         let headLength = end.upperBound - data.startIndex
         guard data.count >= headLength + bodyLength else { return nil }
         let bodyStart = data.startIndex + headLength
-        return (CastHTTPRequest(method: parts[0].uppercased(), path: parts[1], headers: headers,
+        return (CastHTTPRequest(isNVA: parts.dropFirst(2).first?.uppercased().contains("NVA") == true,
+                                method: parts[0].uppercased(), path: parts[1], headers: headers,
                                 body: Data(data[bodyStart ..< bodyStart + bodyLength])),
                 headLength + bodyLength)
     }

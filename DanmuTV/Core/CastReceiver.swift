@@ -1,3 +1,4 @@
+import AVKit
 import BiliKit
 import Darwin
 import Network
@@ -5,7 +6,7 @@ import UIKit
 
 /// What the phone can do to the video player it cast to.
 @MainActor
-protocol CastControllable: AnyObject {
+protocol CastControllable: AVPlayerViewController {
     /// Whether this is already playing that video part or episode (a repeated Play just seeks).
     func castIsPlaying(_ content: CastRequest.Content) -> Bool
     func castPause()
@@ -37,14 +38,31 @@ final class CastReceiver {
 
     /// Kept across launches, so the phone remembers this TV.
     let deviceID: String = {
-        if let id = UserDefaults.standard.string(forKey: "cast.uuid") { return id }
+        if let id = UserDefaults.standard.string(forKey: "cast.uuid"), CastDiscovery.validDeviceID(id) { return id }
         let id = CastDiscovery.makeDeviceID()
         UserDefaults.standard.set(id, forKey: "cast.uuid")
         return id
     }()
 
     /// The name in the phone's cast list.
-    var deviceName: String { CastDiscovery.displayName(device: UIDevice.current.name) }
+    var deviceName: String { CastDiscovery.displayName(device: AppSettings.shared.castName) }
+
+    private var lastPlay: (content: CastRequest.Content, time: TimeInterval)?
+
+    func nameChanged() {
+        guard ssdp != nil else { return }
+        ssdp?.stop()
+        startDiscovery()
+    }
+
+    private func startDiscovery() {
+        let defaults = UserDefaults.standard
+        let bootID = max(1, (defaults.integer(forKey: "cast.bootID") &+ 1) & 0x7FFF_FFFF)
+        defaults.set(bootID, forKey: "cast.bootID")
+        let responder = SSDPResponder(uuid: deviceID, bootID: bootID)
+        responder.start()
+        ssdp = responder
+    }
 
     var isRunning: Bool { listener != nil }
     private var retryTask: Task<Void, Never>?
@@ -53,14 +71,11 @@ final class CastReceiver {
         guard listener == nil, AppSettings.shared.castEnabled else { return }
         listen(attempt: 0)
         guard ssdp == nil else { return }
-        let ssdp = SSDPResponder(uuid: deviceID)
-        ssdp.start()
-        self.ssdp = ssdp
+        startDiscovery()
         Log.cast.info("cast: ready as \(self.deviceName, privacy: .public)")
     }
 
-    /// The port can still be held by the previous listener for a moment after a quick background → foreground:
-    /// retry a few times instead of giving up.
+    /// A quick background → foreground can leave the previous listener holding the port.
     private func listen(attempt: Int) {
         retryTask?.cancel()
         let parameters = NWParameters.tcp
@@ -93,9 +108,9 @@ final class CastReceiver {
     }
 
     private func retry(after attempt: Int) {
-        guard attempt < 5, AppSettings.shared.castEnabled else { return }
+        guard AppSettings.shared.castEnabled else { return }
         retryTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .seconds(min(30, 1 << min(5, attempt))))
             guard let self, !Task.isCancelled, self.ssdp != nil, self.listener == nil else { return }
             self.listen(attempt: attempt + 1)
         }
@@ -110,6 +125,7 @@ final class CastReceiver {
         connections.values.forEach { $0.close() }
         connections = [:]
         sessions = [:]
+        lastPlay = nil
     }
 
     /// For the setting: applies a change right away.
@@ -142,7 +158,7 @@ final class CastReceiver {
     // MARK: Connections
 
     private func accept(_ connection: NWConnection) {
-        let session = CastSession(connection: connection, uuid: deviceID, name: deviceName)
+        let session = CastSession(connection: connection, uuid: deviceID)
         let key = ObjectIdentifier(session)
         session.onCommand = { [weak self, weak session] name, body in
             guard let self, let session else { return }
@@ -157,7 +173,14 @@ final class CastReceiver {
         }
         session.onProjection = { [weak self, weak session] in
             guard let self, let session else { return }
+            for old in self.sessions.values where !session.clientID.isEmpty && old.clientID == session.clientID {
+                old.close()
+            }
+            if self.sessions.count >= 8 {
+                self.sessions.values.min { $0.opened < $1.opened }?.close()
+            }
             self.sessions[key] = session
+            self.sync(session)
             self.lastState = nil
             Log.cast.notice("cast: phone connected")
         }
@@ -169,9 +192,24 @@ final class CastReceiver {
         Log.cast.info("cast: \(name, privacy: .public)")
         let json = body.flatMap { try? JSON(data: $0) }
         switch name {
-        case "GetVolume":
-            session.reply(["volume": 50])
+        case "GetTVInfo", "GetTvInfo":
+            session.reply(["deviceName": deviceName, "deviceId": deviceID, "version": "1", "capability": CastDiscovery.capability])
             return
+        case "GetPlayInfo":
+            let status = player?.castStatus() ?? .stopped
+            session.reply(["position": Int(status.position), "duration": Int(status.duration), "playState": status.state.rawValue])
+            return
+        case "GetVolume":
+            session.reply(["volume": volume])
+            return
+        default:
+            session.reply(nil)
+        }
+        switch name {
+        case "SetVolume":
+            if let value = json?["volume"].int, value >= 0 { volume = value }
+        case "SwitchQn":
+            if let qn = json?["qn"].int { (player as? PlayerViewController)?.castQuality(qn) }
         case "Play", "PlayUrl":
             if let request = CastRequest.parse(command: name, body: body) { play(request) }
         case "Pause":
@@ -181,16 +219,39 @@ final class CastReceiver {
         case "Seek":
             if let seconds = json?["seekTs"].double { player?.castSeek(to: seconds) }
         case "Stop":
+            lastPlay = nil
             // Only a player: never a login sheet or alert that happens to be up.
             if PlayerLauncher.isPlayerShowing { PlayerLauncher.dismissPlayers {} }
         case "SwitchSpeed":
-            if let rate = json?["speed"].double, rate > 0 { player?.castSetSpeed(rate) }
+            if let rate = json?["speed"].double, rate > 0 { player?.castSetSpeed(min(4, max(0.25, rate))) }
         case "SwitchDanmaku":
-            if let json { player?.castSetDanmaku(json["open"].string == "true" || json["open"].intValue == 1) }
+            if let json { player?.castSetDanmaku(json["open"].stringValue.lowercased() == "true" || json["open"].intValue == 1) }
         default:
             break
         }
-        session.reply(nil)
+        if ["Pause", "Resume", "Seek", "SwitchSpeed", "SwitchQn", "SwitchDanmaku"].contains(name) {
+            sync(session)
+        }
+    }
+
+    private var volume: Int {
+        get { Int(((player?.player?.volume ?? 1) * 100).rounded()) }
+        set { player?.player?.volume = Float(min(100, max(0, newValue))) / 100 }
+    }
+
+    private func sync(_ session: CastSession) {
+        guard let status = player?.castStatus() else { return }
+        session.send("OnProgress", body: try? JSONSerialization.data(withJSONObject: [
+            "duration": Int(status.duration), "position": Int(status.position),
+        ]))
+        session.send("OnPlayState", body: try? JSONSerialization.data(withJSONObject: ["playState": status.state.rawValue]))
+        if let quality = (player as? PlayerViewController)?.castQualityInfo {
+            session.send("OnQnSwitch", body: quality)
+        }
+    }
+
+    func qualityChanged(_ data: Data) {
+        for session in sessions.values { session.send("OnQnSwitch", body: data) }
     }
 
     // MARK: UPnP (SOAP)
@@ -223,13 +284,14 @@ final class CastReceiver {
         case ("AVTransport", "Pause"), ("NirvanaControl", "Pause"):
             player?.castPause()
         case ("AVTransport", "Stop"), ("NirvanaControl", "Stop"):
+            lastPlay = nil
             currentURI = ""
             currentMetadata = ""
             if PlayerLauncher.isPlayerShowing { PlayerLauncher.dismissPlayers {} }
         case ("AVTransport", "Seek"), ("NirvanaControl", "Seek"):
             if let target = value("Target"), let seconds = SOAP.seconds(fromTime: target) { player?.castSeek(to: seconds) }
         case ("NirvanaControl", "SetSpeed"):
-            if let rate = value("Speed").flatMap(Double.init), rate > 0 { player?.castSetSpeed(rate) }
+            if let rate = value("Speed").flatMap(Double.init), rate > 0 { player?.castSetSpeed(min(4, max(0.25, rate))) }
         case ("NirvanaControl", "SetDanmakuSwitch"):
             if let on = value("DesiredSwitch") { player?.castSetDanmaku(["1", "true", "on", "open"].contains(on.lowercased())) }
         case ("AVTransport", "GetTransportInfo"):
@@ -249,7 +311,11 @@ final class CastReceiver {
         case ("AVTransport", "GetTransportSettings"):
             values = [("PlayMode", "NORMAL"), ("RecQualityMode", "NOT_IMPLEMENTED")]
         case ("RenderingControl", "GetVolume"):
-            values = [("CurrentVolume", "100")]
+            values = [("CurrentVolume", String(volume))]
+        case ("RenderingControl", "SetVolume"):
+            if let level = value("DesiredVolume").flatMap(Int.init) { volume = level }
+        case ("NirvanaControl", "SwitchQuality"):
+            if let qn = value("Qn").flatMap(Int.init) { (player as? PlayerViewController)?.castQuality(qn) }
         case ("RenderingControl", "GetMute"):
             values = [("CurrentMute", "0")]
         case ("ConnectionManager", "GetProtocolInfo"):
@@ -273,16 +339,20 @@ final class CastReceiver {
     }
 
     private func play(_ request: CastRequest) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastPlay, lastPlay.content == request.content, now - lastPlay.time < 0.8 { return }
+        lastPlay = (request.content, now)
         if let player, player.castIsPlaying(request.content) {
+            if let qn = request.desiredQuality { (player as? PlayerViewController)?.castQuality(qn) }
             if request.startAt > 0 { player.castSeek(to: request.startAt) }
             player.castResume()
             return
         }
         switch request.content {
         case let .video(aid, cid):
-            PlayerLauncher.playCast(aid: aid, cid: cid, startAt: request.startAt)
+            PlayerLauncher.playCast(aid: aid, cid: cid, startAt: request.startAt, quality: request.desiredQuality)
         case let .episode(epID, seasonID):
-            PlayerLauncher.playCast(seasonID: seasonID > 0 ? seasonID : nil, epID: epID, startAt: request.startAt)
+            PlayerLauncher.playCast(seasonID: seasonID > 0 ? seasonID : nil, epID: epID, startAt: request.startAt, quality: request.desiredQuality)
         case let .live(roomID):
             LiveLauncher.open(LiveRoom(roomID: roomID, title: "", cover: "", uname: "", face: ""))
         }
@@ -299,19 +369,23 @@ private final class CastSession {
     var onProjection: (() -> Void)?
     var onClose: (() -> Void)?
 
+    private static let httpServer = "Linux/3.0.0, UPnP/1.0, Platinum/1.0.5.13"
     private let connection: NWConnection
     private let uuid: String
-    private let name: String
     private var buffer = Data()
     private var decoder: NVA.Decoder?
-    /// Frames are numbered per connection; ours continue from the phone's.
+    let opened = Date()
+    private(set) var clientID = ""
+    private var replySeq: UInt32 = 0
+    private var heartbeat: Task<Void, Never>?
+    private var pendingWrites = 0
+    private var lastDrain = ProcessInfo.processInfo.systemUptime
     private var seq: UInt32 = 0
     private var closed = false
 
-    init(connection: NWConnection, uuid: String, name: String) {
+    init(connection: NWConnection, uuid: String) {
         self.connection = connection
         self.uuid = uuid
-        self.name = name
     }
 
     func start() {
@@ -327,7 +401,7 @@ private final class CastSession {
         receive()
         // Description fetches finish within seconds; a connection that never sets up casting doesn't stay open.
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(60))
+            try? await Task.sleep(for: .seconds(10))
             guard let self, self.decoder == nil else { return }
             self.close()
         }
@@ -336,6 +410,7 @@ private final class CastSession {
     func close() {
         guard !closed else { return }
         closed = true
+        heartbeat?.cancel()
         connection.cancel()
         onClose?()
     }
@@ -346,13 +421,23 @@ private final class CastSession {
     }
 
     func reply(_ body: [String: Any]?) {
-        seq &+= 1
-        write(NVA.encode(.reply(seq: seq, body: body.flatMap { try? JSONSerialization.data(withJSONObject: $0) })))
+        write(NVA.encode(.reply(seq: replySeq, body: body.flatMap { try? JSONSerialization.data(withJSONObject: $0) })))
     }
 
     private func write(_ data: Data) {
         guard !closed else { return }
-        connection.send(content: data, completion: .contentProcessed { _ in })
+        let now = ProcessInfo.processInfo.systemUptime
+        if pendingWrites == 0 { lastDrain = now }
+        guard pendingWrites < 128, now - lastDrain < 30 else { return close() }
+        pendingWrites += 1
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingWrites -= 1
+                self.lastDrain = ProcessInfo.processInfo.systemUptime
+                if error != nil { self.close() }
+            }
+        })
     }
 
     /// Closes once what was written has gone out (cancelling right away would drop it).
@@ -403,7 +488,7 @@ private final class CastSession {
             while let frame = try decoder?.next() {
                 switch frame {
                 case let .command(seq, name, body):
-                    self.seq = seq
+                    self.replySeq = seq
                     onCommand?(name, body)
                 case .reply, .ping:
                     break
@@ -418,27 +503,50 @@ private final class CastSession {
     private func respond(to request: CastHTTPRequest) {
         // Bodies stay out of the log: the phone's _nva_ext_ carries an access key.
         Log.cast.info("cast http: \(request.method, privacy: .public) \(request.path, privacy: .public)")
-        if request.method == "SETUP" || request.method == "RESTORE", request.path.hasPrefix("/projection") {
+        if request.isNVA || ["SETUP", "RESTORE", "STARTRESTORE"].contains(request.method) {
+            clientID = request.headers["uuid"] ?? ""
+            let session = request.headers["session"] ?? ""
             write(head("NVA/1.0 200 OK", [
-                ("Session", request.headers["session"] ?? ""),
                 ("NvaVersion", "1"),
+                ("Session", session.isEmpty ? UUID().uuidString.lowercased() : session),
                 ("Connection", "Keep-Alive"),
                 ("UUID", uuid),
-                ("User-Agent", CastDiscovery.server),
+                ("Date", CastDiscovery.httpDate(Date())),
+                ("Content-Length", "0"),
+                ("Server", Self.httpServer),
             ]))
             decoder = NVA.Decoder()
             onProjection?()
+            heartbeat = Task { [weak self] in
+                while let self, !self.closed, !Task.isCancelled {
+                    self.seq &+= 1
+                    self.write(NVA.encode(.ping(seq: self.seq)))
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
             return
         }
         let path = request.path.split(separator: "?").first.map(String.init) ?? request.path
         switch (request.method, path) {
-        case ("GET", "/description.xml"):
-            http(200, xml: CastDiscovery.description(uuid: uuid, name: name))
-        case ("GET", _) where path.hasPrefix("/dlna/") && path.hasSuffix(".xml"):
-            let name = String(path.dropFirst("/dlna/".count).dropLast(".xml".count))
-            if let xml = CastDiscovery.serviceDescription(named: name) { http(200, xml: xml) } else { notFound() }
+        case ("HEAD", _):
+            http(200, xml: "")
+        case ("GET", _) where path.contains("/dlna/") && path.hasSuffix(".xml"):
+            let service = String((path.split(separator: "/").last ?? "").dropLast(4))
+            if path.hasPrefix("/desc/") {
+                http(200, xml: CastDiscovery.projectionServiceDescription(named: service))
+            } else if let xml = CastDiscovery.serviceDescription(named: service) {
+                http(200, xml: xml)
+            } else {
+                notFound()
+            }
+        case ("GET", _):
+            var base = "http://127.0.0.1:\(NVA.port)/"
+            if case let .hostPort(host, port) = connection.currentPath?.localEndpoint {
+                base = "http://\(host):\(port)/"
+            }
+            http(200, xml: CastDiscovery.description(uuid: uuid, name: CastReceiver.shared.deviceName, baseURL: base))
         case ("POST", _) where path.hasSuffix("/action") || path.hasSuffix("/control"):
-            let name = path.split(separator: "/").first.map(String.init) ?? ""
+            let name = path.split(separator: "/").dropLast().last.map(String.init) ?? ""
             let action = SOAP.action(header: request.headers["soapaction"])?.name ?? ""
             http(200, xml: onSOAP?(name, action, String(decoding: request.body, as: UTF8.self)) ?? "")
         case ("SUBSCRIBE", _), ("UNSUBSCRIBE", _):
@@ -458,7 +566,7 @@ private final class CastSession {
         write(head("HTTP/1.1 \(status) OK", [
             ("Content-Type", "text/xml; charset=\"utf-8\""),
             ("Content-Length", "\(body.count)"),
-            ("Server", CastDiscovery.server),
+            ("Server", Self.httpServer),
         ]) + body)
     }
 
@@ -485,7 +593,10 @@ private final class SSDPResponder: @unchecked Sendable {
         return generation == latestGeneration
     }
 
-    init(uuid: String) {
+    private let bootID: Int
+
+    init(uuid: String, bootID: Int) {
+        self.bootID = bootID
         self.uuid = uuid
         Self.generationLock.lock()
         Self.latestGeneration += 1
@@ -497,7 +608,15 @@ private final class SSDPResponder: @unchecked Sendable {
         lock.lock()
         running = true
         lock.unlock()
-        let thread = Thread { [self] in run() }
+        let thread = Thread { [self] in
+            var delay = 0.3
+            while isRunning {
+                run()
+                guard isRunning else { return }
+                Thread.sleep(forTimeInterval: delay)
+                delay = min(5, delay * 2)
+            }
+        }
         thread.name = "DanmuTV.ssdp"
         thread.qualityOfService = .utility
         thread.start()
@@ -550,7 +669,7 @@ private final class SSDPResponder: @unchecked Sendable {
         var interfaces: [Interface] = []
         var buffer = [UInt8](repeating: 0, count: 2048)
         while isRunning {
-            if Date().timeIntervalSince(lastNotify) >= 5 {
+            if Date().timeIntervalSince(lastNotify) >= 30 {
                 lastNotify = Date()
                 interfaces = Self.interfaces()
                 for interface in interfaces {
@@ -566,13 +685,13 @@ private final class SSDPResponder: @unchecked Sendable {
             let count = withUnsafeMutablePointer(to: &from) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buffer, buffer.count, 0, $0, &fromLength) }
             }
-            guard count > 0, let message = String(bytes: buffer[0 ..< count], encoding: .utf8) else { continue }
+            guard isRunning, count > 0, let message = String(bytes: buffer[0 ..< count], encoding: .utf8) else { continue }
             let targets = CastDiscovery.answers(toSearch: message)
             guard !targets.isEmpty,
                   let interface = interfaces.first(where: { $0.address.s_addr & $0.mask.s_addr == from.sin_addr.s_addr & $0.mask.s_addr }) ?? interfaces.first
             else { continue }
             for target in targets {
-                let text = CastDiscovery.searchResponse(target: target, uuid: uuid, location: location(interface))
+                let text = CastDiscovery.searchResponse(target: target, uuid: uuid, location: location(interface), bootID: bootID)
                 send(text, to: from)
             }
         }
@@ -582,19 +701,19 @@ private final class SSDPResponder: @unchecked Sendable {
         for interface in Self.interfaces() {
             setMulticastInterface(interface)
             for target in CastDiscovery.targets {
-                send(CastDiscovery.notify(target: target, uuid: uuid, location: location(interface), alive: false), to: Self.multicastAddress)
+                send(CastDiscovery.notify(target: target, uuid: uuid, location: location(interface), bootID: bootID, alive: false), to: Self.multicastAddress)
             }
         }
     }
 
     private func location(_ interface: Interface) -> String {
-        "http://\(interface.text):\(NVA.port)/description.xml"
+        "http://\(interface.text):\(NVA.port)/desc/\(bootID)/description.xml"
     }
 
     private func announce(on interface: Interface) {
         setMulticastInterface(interface)
         for target in CastDiscovery.targets {
-            send(CastDiscovery.notify(target: target, uuid: uuid, location: location(interface)), to: Self.multicastAddress)
+            send(CastDiscovery.notify(target: target, uuid: uuid, location: location(interface), bootID: bootID), to: Self.multicastAddress)
         }
     }
 
