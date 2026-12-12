@@ -64,6 +64,29 @@ final class PlayerFeatureTests: RemoteTestCase {
         XCTAssertTrue(marker.waitForNonExistence(timeout: 5))
     }
 
+    func testBackDuringRepeatedPauseRevealsKeepsVideoPaused() {
+        play()
+        let id = state()["id"]
+        for cycle in 0..<3 {
+            if cycle > 0 {
+                press(.playPause)
+                waitForPlaying()
+            }
+            remote.press(.playPause)
+            let revealed = NSPredicate(format: "value CONTAINS 'controls=true' AND value CONTAINS 'status=paused'")
+            guard XCTWaiter.wait(for: [expectation(for: revealed, evaluatedWith: marker)], timeout: 3) == .completed
+            else { return XCTFail("Pause did not reveal the transport bar") }
+            press(.menu)
+            guard marker.exists else { return XCTFail("Back exited on pause \(cycle + 1)") }
+            let after = state()
+            XCTAssertEqual(after["id"], id)
+            XCTAssertEqual(after["status"], "paused")
+            XCTAssertEqual(after["controls"], "false")
+        }
+        press(.menu)
+        XCTAssertTrue(marker.waitForNonExistence(timeout: 5))
+    }
+
     func testVideoCardPlaysThenSelectOpensDetail() {
         launch("danmutv://tab/recommend", settle: 8)
         press(.down, 2)

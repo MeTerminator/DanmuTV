@@ -59,6 +59,8 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private let overlay = PlayerOverlayView()
     /// 高能进度条 above the scrubber (shown with the transport bar), and its busiest moments as markers.
     private let heatBar = HeatBarView()
+    private var backStartedWithControls = false
+    private var transportBarTransition = 0
     private var transportBarVisible = false {
         didSet {
             #if DEBUG
@@ -178,6 +180,11 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         infoSelect.addTarget(self, action: #selector(selectInfoTab))
         infoSelect.require(toFail: hold)
         view.addGestureRecognizer(infoSelect)
+        let back = UITapGestureRecognizer()
+        back.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
+        back.allowedTouchTypes = []
+        back.delegate = self
+        view.addGestureRecognizer(back)
         CastReceiver.shared.player = self
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "debugPanel") { setDebug(true) }
@@ -1674,9 +1681,19 @@ extension PlayerViewController: CastControllable {
     }
 }
 
+extension PlayerViewController: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+        // AVKit can hide the bar between key down and the dismissal request.
+        // Observe each Back press without competing with native menus or scrubbing.
+        if press.type == .menu { backStartedWithControls = transportBarVisible }
+        return false
+    }
+}
+
 extension PlayerViewController: AVPlayerViewControllerDelegate {
     func playerViewControllerShouldDismiss(_: AVPlayerViewController) -> Bool {
-        guard transportBarVisible, !tornDown, !PictureInPicture.keeps(self) else { return true }
+        guard !tornDown, !PictureInPicture.keeps(self) else { return true }
+        guard transportBarVisible else { return !backStartedWithControls }
 
         // Back should clear the title and scrubber before it can close playback.
         // Re-enable native controls on the next run loop so the remote can reveal them again.
@@ -1694,12 +1711,19 @@ extension PlayerViewController: AVPlayerViewControllerDelegate {
     func playerViewController(_: AVPlayerViewController, willTransitionToVisibilityOfTransportBar visible: Bool,
                               with coordinator: AVPlayerViewControllerAnimationCoordinator)
     {
-        transportBarVisible = visible
-        coordinator.addCoordinatedAnimations({ [heatBar] in heatBar.alpha = visible ? 1 : 0 }, completion: nil)
+        transportBarTransition += 1
+        let transition = transportBarTransition
+        if visible { transportBarVisible = true }
+        coordinator.addCoordinatedAnimations({ [heatBar] in heatBar.alpha = visible ? 1 : 0 }) { [weak self] finished in
+            // A new reveal can interrupt a fade-out. Only the current hide may clear visibility.
+            guard let self, finished, !visible, self.transportBarTransition == transition else { return }
+            self.transportBarVisible = false
+        }
     }
 
     func playerViewControllerWillStartPictureInPicture(_: AVPlayerViewController) {
         PictureInPicture.willStart(self)
+        backStartedWithControls = false
         transportBarVisible = false
         heatBar.alpha = 0
     }
