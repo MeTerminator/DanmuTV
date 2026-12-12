@@ -25,6 +25,7 @@ private struct UGCDetailView: View {
     @State private var error: String?
     @State private var actions: VideoActions?
     @FocusState private var playFocused: Bool
+    @FocusState private var ownerFocused: Bool
 
     var body: some View {
         let cover = detail?.item.cover ?? item.cover
@@ -64,13 +65,22 @@ private struct UGCDetailView: View {
                 NavigationLink(value: UserRoute(mid: shown.ownerMid, name: shown.ownerName)) {
                     HStack(spacing: 14) {
                         Avatar(url: shown.ownerFace, size: 56)
-                        Text(shown.ownerName).font(Theme.Font.headline)
-                        Image(systemName: "chevron.right").font(Theme.Font.caption).foregroundStyle(Theme.textTertiary)
+                        Text(shown.ownerName).font(Theme.Font.headline).lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(Theme.Font.caption)
+                            .opacity(ownerFocused ? 0.8 : 0.6)
                     }
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 10)
+                    .foregroundStyle(ownerFocused ? Color.black : .white)
+                    .padding(6)
+                    .padding(.trailing, 16)
+                    .background(ownerFocused ? Color.white : .clear, in: Capsule())
+                    .contentShape(Capsule())
+                    .scaleEffect(ownerFocused ? 1.05 : 1)
+                    .animation(Theme.motion, value: ownerFocused)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(ActionButtonStyle())
+                .focused($ownerFocused)
+                .accessibilityLabel(shown.ownerName)
             }
 
             Text(shown.title)
@@ -104,8 +114,23 @@ private struct UGCDetailView: View {
             }
 
             HStack(alignment: .top, spacing: Theme.Spacing.m) {
-                PrimaryButton(title: "播放", systemImage: "play.fill") { play(pageIndex: 0, resumeLastPage: true) }
-                    .focused($playFocused)
+                Button {
+                    play(pageIndex: 0, resumeLastPage: true)
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(Theme.Font.headline)
+                        // Compensate for the triangle's heavier left edge.
+                        .offset(x: 3)
+                        .frame(width: 184, height: 84)
+                        .foregroundStyle(playFocused ? Color.black : Theme.accent)
+                        .background(playFocused ? Color.white : Theme.accent.opacity(0.25), in: Capsule())
+                        .contentShape(Capsule())
+                        .scaleEffect(playFocused ? 1.1 : 1)
+                        .animation(Theme.motion, value: playFocused)
+                }
+                .buttonStyle(ActionButtonStyle())
+                .accessibilityLabel("播放")
+                .focused($playFocused)
                 if let actions, detail?.isPartial != true {
                     VideoActionRow(actions: actions, shareURL: API.shareURL(bvid: shown.bvid))
                 }
