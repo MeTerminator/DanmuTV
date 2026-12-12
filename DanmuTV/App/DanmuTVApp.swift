@@ -48,7 +48,7 @@ struct RootView: View {
         // One ground for every tab: ink tinted by whatever is focused. Pages draw nothing opaque over it.
         // A background (not a ZStack sibling): its image swaps must never re-lay out the tabs' scroll views.
         Group {
-            TabView(selection: tabSelection) {
+            TabView(selection: $tab) {
                 BrowseStack(path: path(for: .recommend)) { RecommendView() }
                     .environment(\.tabReselectCount, reselectCounts[.recommend, default: 0])
                     .tabItem { Text("推荐") }
@@ -83,6 +83,15 @@ struct RootView: View {
             }
         }
         .background { AmbientBackdrop() }
+        .background {
+            TabBarSelectObserver {
+                if paths[tab]?.isEmpty == false {
+                    paths[tab] = NavigationPath()
+                } else {
+                    reselectCounts[tab, default: 0] += 1
+                }
+            }
+        }
         .overlay(alignment: .bottom) {
             if let text = AppNotice.shared.text {
                 NoticePill(text: text).padding(.bottom, 70)
@@ -147,22 +156,6 @@ struct RootView: View {
         Binding(
             get: { paths[tab, default: NavigationPath()] },
             set: { paths[tab] = $0 }
-        )
-    }
-
-    private var tabSelection: Binding<Tab> {
-        Binding(
-            get: { tab },
-            set: { newTab in
-                // Moving focus between tabs preserves each stack. Confirming the focused tab returns to its root.
-                if newTab != tab {
-                    tab = newTab
-                } else if paths[newTab]?.isEmpty == false {
-                    paths[newTab] = NavigationPath()
-                } else {
-                    reselectCounts[newTab, default: 0] += 1
-                }
-            }
         )
     }
 
@@ -241,6 +234,52 @@ struct RootView: View {
         default:
             break
         }
+    }
+}
+
+/// tvOS selects tabs on focus. Pressing Select on the active tab need not write the selection binding again.
+private struct TabBarSelectObserver: UIViewRepresentable {
+    let onSelect: () -> Void
+
+    func makeUIView(context: Context) -> ObserverView { ObserverView() }
+
+    func updateUIView(_ view: ObserverView, context: Context) {
+        view.onSelect = onSelect
+    }
+
+    final class ObserverView: UIView, UIGestureRecognizerDelegate {
+        var onSelect: (() -> Void)?
+        private lazy var tap: UITapGestureRecognizer = {
+            let gesture = UITapGestureRecognizer(target: self, action: #selector(selected))
+            gesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
+            gesture.allowedTouchTypes = []
+            gesture.cancelsTouchesInView = false
+            gesture.delegate = self
+            return gesture
+        }()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            tap.view?.removeGestureRecognizer(tap)
+            window?.addGestureRecognizer(tap)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+            guard press.type == .select, let window else { return false }
+            var view = UIFocusSystem.focusSystem(for: window)?.focusedItem as? UIView
+            while let current = view {
+                if current is UITabBar { return true }
+                view = current.superview
+            }
+            return false
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        @objc private func selected() { onSelect?() }
     }
 }
 

@@ -45,6 +45,17 @@ final class FocusFlowTests: RemoteTestCase {
         XCTAssertTrue(app.buttons["详情"].isHittable)
     }
 
+    func testSelectFocusedRecommendTabFromVideoDetail() {
+        launch("danmutv://video/BV1vGp46bEdw", settle: 8)
+        XCTAssertEqual(focusedLabel, "播放")
+        for _ in 0..<3 where focusedLabel != "推荐" { press(.up) }
+        XCTAssertEqual(focusedLabel, "推荐")
+        XCTAssertFalse(app.buttons["详情"].isHittable, "Focusing the tab should keep the detail open")
+        press(.select)
+        XCTAssertTrue(app.staticTexts["更多推荐"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["详情"].isHittable)
+    }
+
     func testHomePlayDoublePressOpensOnePlayer() {
         launch("danmutv://tab/recommend", settle: 8)
         press(.down)
