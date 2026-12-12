@@ -76,24 +76,38 @@ public final class HLSSession: @unchecked Sendable {
         return selection.videos.firstIndex { !$0.isHDR && $0.height <= 1080 }
     }
 
-    /// Reads the init segments of HDR/DV variants so the master declares the right codec strings and
-    /// VIDEO-RANGE (Dolby Vision compatibility and PQ vs HLG are only in the file, not the API).
+    /// Overlap the first audio/video index requests with init parsing and AVPlayer setup.
+    /// Playlist requests share in-flight work and can retry failed prefetches normally.
+    public func prefetchStartupIndexes() async {
+        let i = startVariant ?? 0
+        guard selection.videos.indices.contains(i) else { return }
+        async let audio = try? segmentIndex("a", stream: selection.audio, startingAt: 0)
+        async let video = try? segmentIndex("v\(i)", stream: selection.videos[i], startingAt: 0)
+        _ = await (audio, video)
+    }
+
+    /// HDR/DV codec strings and VIDEO-RANGE come from independent init segments.
     public func prepare() async {
-        async let audio = prepareAudio()
-        for (i, v) in selection.videos.enumerated() where v.isHDR {
-            for candidate in trackURLs["v\(i)"] ?? [] {
-                guard let url = URL(string: candidate), let data = try? await fetch(url, v.initRange),
-                      let info = MP4Init.parse(data) else { continue }
-                lock.withLock { initInfo[i] = info }
-                Log.player.info("v\(i) init: \(info.sampleEntry, privacy: .public) dv=\(info.dvProfile ?? -1).\(info.dvCompatibility ?? -1) transfer=\(info.transfer ?? -1)")
-                break
+        await withTaskGroup(of: Void.self) { group in
+            if selection.audioFormat != .aac { group.addTask { await self.prepareAudio() } }
+            for (i, v) in selection.videos.enumerated() where v.isHDR {
+                group.addTask { await self.prepareVideo(i, stream: v) }
             }
         }
-        await audio
+    }
+
+    private func prepareVideo(_ i: Int, stream: DashStream) async {
+        for candidate in trackURLs["v\(i)"] ?? [] {
+            guard !Task.isCancelled else { return }
+            guard let url = URL(string: candidate), let data = try? await fetch(url, stream.initRange),
+                  let info = MP4Init.parse(data) else { continue }
+            lock.withLock { initInfo[i] = info }
+            Log.player.info("v\(i) init: \(info.sampleEntry, privacy: .public) dv=\(info.dvProfile ?? -1).\(info.dvCompatibility ?? -1) transfer=\(info.transfer ?? -1)")
+            return
+        }
     }
 
     private func prepareAudio() async {
-        guard selection.audioFormat != .aac else { return }
         for candidate in trackURLs["a"] ?? [] {
             guard !Task.isCancelled else { return }
             guard let url = URL(string: candidate),

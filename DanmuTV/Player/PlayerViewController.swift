@@ -85,7 +85,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private var skipped: Set<SkipRange> = []
     /// Sponsor segments and the page they belong to (kept across quality switches of that page).
     private var sponsorSkips: (cid: Int, ranges: [SkipRange]) = (0, [])
-    private let detailSelect = DetailSelectRecognizer()
+    private let infoSelect = InfoSelectRecognizer()
     private var pendingSkip: SkipRange?
     /// 播完自动播放相关推荐: what follows when this video (its last part) ends.
     private var relatedNext: VideoItem?
@@ -109,7 +109,10 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private static let upNextLeadTime: Double = 10
     private static let maxRecoveryAttempts = 2
 
-    init(request: PlayRequest) {
+    private var initialLookup: Task<PlayInfo, Error>?
+
+    init(request: PlayRequest, initialLookup: Task<PlayInfo, Error>? = nil) {
+        self.initialLookup = initialLookup
         manualQuality = request.castQuality
         phase = .starting(PlaybackTarget(request: request, story: nil))
         super.init(nibName: nil, bundle: nil)
@@ -164,9 +167,10 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         hold.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
         hold.minimumPressDuration = 0.5
         view.addGestureRecognizer(hold)
-        detailSelect.addTarget(self, action: #selector(openDetail))
-        detailSelect.require(toFail: hold)
-        view.addGestureRecognizer(detailSelect)
+        infoSelect.player = self
+        infoSelect.addTarget(self, action: #selector(selectInfoTab))
+        infoSelect.require(toFail: hold)
+        view.addGestureRecognizer(infoSelect)
         CastReceiver.shared.player = self
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "debugPanel") { setDebug(true) }
@@ -215,6 +219,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     func teardown() {
         guard !tornDown else { return }
         tornDown = true
+        initialLookup?.cancel()
         debugTimer?.invalidate()
         debugTimer = nil
         loadTask?.cancel()
@@ -255,25 +260,35 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private func load(_ start: StartPosition, switchingAudio: Bool) async {
         do {
-            var info: PlayInfo
+            var lookup = initialLookup
+            initialLookup = nil
+            defer { lookup?.cancel() }
+            let info: PlayInfo
+            var pageInfo: JSON?
             if switchingAudio, let cached = playInfo {
                 info = cached
-            } else {
-                info = try await fetchPlayInfo()
-            }
-            try Task.checkCancellation()
-            if request.resumeLastPage, !request.isPGC {
-                request.resumeLastPage = false
-                let lastCID = request.pages.count > 1 && AppSettings.shared.resumePlayback
-                    ? ((try? await API.playerInfo(bvid: request.bvid, cid: request.cid))?["last_play_cid"].intValue ?? 0) : 0
+            } else if request.resumeLastPage, !request.isPGC, request.entries.count > 1,
+                      AppSettings.shared.resumePlayback, BiliClient.shared.currentAccount != nil {
+                // Snapshot the first part: a history response may change the target while playurl is in flight.
+                let (bvid, cid) = (request.bvid, request.cid)
+                if lookup == nil { lookup = Task { try await API.playInfo(bvid: bvid, cid: cid) } }
+                let history = try? await API.playerInfo(bvid: bvid, cid: cid)
                 try Task.checkCancellation()
-                if let page = PlaybackPolicy.resumePage(lastPlayCID: lastCID, pages: request.pages, current: request.pageIndex) {
+                if let page = PlaybackPolicy.resumePage(lastPlayCID: history?["last_play_cid"].intValue ?? 0,
+                                                        pages: request.pages, current: request.pageIndex) {
                     Log.player.info("resuming at page \(page + 1) from history")
+                    lookup?.cancel()
                     request.pageIndex = page
                     info = try await fetchPlayInfo()
-                    try Task.checkCancellation()
+                } else {
+                    pageInfo = history
+                    info = try await fetchPlayInfo(lookup)
                 }
+            } else {
+                info = try await fetchPlayInfo(lookup)
             }
+            try Task.checkCancellation()
+            request.resumeLastPage = false
             if request.isChargeOnly, info.isPreview {
                 showChargeNotice()
                 rollBackSwitch()
@@ -338,7 +353,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             applySkipMarkers(to: item)
             if isNewPage {
                 extrasCID = request.cid
-                loadPageExtras(item: item)
+                loadPageExtras(item: item, pageInfo: pageInfo)
                 updateInfoPanel()
             } else {
                 // Same page, new item (quality switch / recovery): keep danmaku and subtitles as they are.
@@ -370,8 +385,15 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         }
     }
 
-    private func fetchPlayInfo() async throws -> PlayInfo {
-        request.isPGC
+    private func fetchPlayInfo(_ lookup: Task<PlayInfo, Error>? = nil) async throws -> PlayInfo {
+        if let lookup {
+            return try await withTaskCancellationHandler {
+                try await lookup.value
+            } onCancel: {
+                lookup.cancel()
+            }
+        }
+        return request.isPGC
             ? try await API.pgcPlayInfo(epID: request.epID, cid: request.cid)
             : try await API.playInfo(bvid: request.bvid, cid: request.cid)
     }
@@ -384,6 +406,8 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                                             fastLoad: AppSettings.shared.fastLoad)
             let asset = AVURLAsset(url: DashResourceLoader.masterURL, options: headers)
             asset.resourceLoader.setDelegate(loader, queue: loader.queue)
+            // Prime the same cache AVPlayer reads, without delaying attachment on a slow mirror.
+            Task { [session = loader.session] in await session.prefetchStartupIndexes() }
             // HDR/DV attributes come from the files' init segments (a few KB each).
             await loader.session.prepare()
             Log.player.info("DASH \(selection.videos.map(\.id), privacy: .public) codec \(selection.videos[0].codecs, privacy: .public), \(loader.session.mirrors) mirror(s)")
@@ -695,9 +719,11 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         player?.pause()
     }
 
-    /// Buttons over the video: 跳过片头/片尾 while inside an OP/ED (when not auto-skipping), and the
-    /// one-press 下一P/下一集 button, which becomes the 即将播放 prompt near the end.
+    /// Only time-sensitive skip and story choices belong over the picture.
     private func updateContextualActions(upNext: Bool, skip: SkipRange? = nil) {
+        if !isSwitchingPage {
+            updateNextPanel(upNext: upNext)
+        }
         var actions: [UIAction] = []
         if awaitingStoryChoice {
             actions.append(UIAction(title: "选择剧情", image: UIImage(systemName: "arrow.triangle.branch")) { [weak self] _ in
@@ -708,19 +734,6 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             actions.append(UIAction(title: Self.skipLabel(skip.kind, past: false), image: UIImage(systemName: "forward.fill")) { [weak self] _ in
                 self?.skipped.insert(skip)
                 self?.player?.seek(to: CMTime(seconds: skip.end, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-            })
-        }
-        if request.hasNextPage, !isSwitchingPage {
-            let next = request.entries[request.pageIndex + 1]
-            let label = request.isPGC ? "下一集 " : "下一P "
-            actions.append(UIAction(title: (upNext ? "即将播放 " : label) + next.title, image: UIImage(systemName: "forward.end.fill")) { [weak self] _ in
-                guard let self else { return }
-                self.playPage(self.request.pageIndex + 1)
-            })
-        } else if upNext, let next = relatedNext, !isSwitchingPage, story == nil {
-            // Only near the end: a permanent button for an unrelated video would be noise.
-            actions.append(UIAction(title: "即将播放 " + next.title, image: UIImage(systemName: "forward.end.fill")) { [weak self] _ in
-                self?.playRelated(next)
             })
         }
         guard actions.map(\.title) != contextualActions.map(\.title) else { return }
@@ -1086,7 +1099,22 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         }
     }
 
-    @objc private func openDetail() {
+    @objc private func selectInfoTab() {
+        guard let selected = infoSelect.selectedPanel else { return }
+        if selected === customInfoViewControllers.first { openDetail() }
+        else if selected === customInfoViewControllers.last { playNext() }
+    }
+
+    private func playNext() {
+        guard !tornDown, !isSwitchingPage else { return }
+        if request.hasNextPage {
+            playPage(request.pageIndex + 1)
+        } else if let next = relatedNext, story == nil {
+            playRelated(next)
+        }
+    }
+
+    private func openDetail() {
         guard !tornDown, !isSwitchingPage, !isBeingDismissed else { return }
         let current = request
         PlayerLauncher.dismissPlayers {
@@ -1109,14 +1137,37 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             .tint(Theme.accent))
         panel.title = "详情"
         panel.preferredContentSize = CGSize(width: 0, height: 300)
-        detailSelect.panel = panel
         customInfoViewControllers = [panel]
+        updateNextPanel(upNext: false)
+    }
+
+    private func updateNextPanel(upNext: Bool) {
+        guard let detail = customInfoViewControllers.first else { return }
+        let label: String
+        let title: String
+        if request.hasNextPage {
+            label = request.isPGC ? "下一集" : "下一P"
+            title = request.entries[request.pageIndex + 1].title
+        } else if upNext, let next = relatedNext, story == nil {
+            label = "下一个视频"
+            title = next.title
+        } else {
+            if customInfoViewControllers.count > 1 { customInfoViewControllers = [detail] }
+            return
+        }
+        guard customInfoViewControllers.count == 1 else { return }
+        let next = UIHostingController(rootView: NextVideoPanel(title: title, label: label) { [weak self] in
+            self?.playNext()
+        })
+        next.title = label
+        next.preferredContentSize = detail.preferredContentSize
+        customInfoViewControllers = [detail, next]
     }
 
     // MARK: Danmaku, subtitles, chapters
 
     /// Per-page extras that don't block playback.
-    private func loadPageExtras(item: AVPlayerItem) {
+    private func loadPageExtras(item: AVPlayerItem, pageInfo: JSON?) {
         loadRelatedNext()
         overlay.load(cid: request.cid, accountRules: AccountDanmakuRules.cached)
         appliedRuleCount = AccountDanmakuRules.cached.count
@@ -1144,7 +1195,11 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                 self.appliedRuleCount = AccountDanmakuRules.cached.count
                 self.overlay.applyAccountRules(AccountDanmakuRules.cached)
             }
-            guard let info = try? await API.playerInfo(bvid: bvid, cid: cid), !Task.isCancelled, let self, self.extrasCID == cid else { return }
+            let info: JSON
+            if let pageInfo { info = pageInfo }
+            else if let fetched = try? await API.playerInfo(bvid: bvid, cid: cid) { info = fetched }
+            else { return }
+            guard !Task.isCancelled, let self, self.extrasCID == cid else { return }
             let chapters = API.chapters(fromPlayerInfo: info)
             self.chapterGroups = chapters.map { chapter in
                 AVTimedMetadataGroup(items: [Self.metadataItem(.commonIdentifierTitle, chapter.title as NSString)],
@@ -1574,9 +1629,10 @@ extension PlayerViewController: AVPlayerViewControllerDelegate {
     }
 }
 
-/// AVKit previews the custom tab on focus. Only Select on its header should leave playback.
-private final class DetailSelectRecognizer: UITapGestureRecognizer, UIGestureRecognizerDelegate {
-    weak var panel: UIViewController?
+/// AVKit previews tabs on focus. Only Select on the header should activate a tab.
+private final class InfoSelectRecognizer: UITapGestureRecognizer, UIGestureRecognizerDelegate {
+    weak var player: AVPlayerViewController?
+    weak var selectedPanel: UIViewController?
 
     init() {
         super.init(target: nil, action: nil)
@@ -1587,11 +1643,21 @@ private final class DetailSelectRecognizer: UITapGestureRecognizer, UIGestureRec
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
-        guard press.type == .select, let window = view?.window, let title = panel?.title,
+        selectedPanel = nil
+        guard press.type == .select, let window = view?.window, let panels = player?.customInfoViewControllers,
               let focus = UIFocusSystem.focusSystem(for: window)?.focusedItem as? UIView else { return false }
-        if focus.accessibilityLabel == title || (focus as? UIButton)?.currentTitle == title { return true }
-        // Some tvOS versions expose no label for the focused tab. Its preview sits below the header.
-        guard let panelView = panel?.viewIfLoaded, panelView.window === window,
+        if let title = (focus as? UIButton)?.currentTitle ?? focus.accessibilityLabel, !title.isEmpty {
+            selectedPanel = panels.first { $0.title == title }
+        } else {
+            // Some tvOS versions expose no label. Only use an unambiguous visible preview.
+            let visible = panels.filter { isPreview($0, below: focus, in: window) }
+            if visible.count == 1 { selectedPanel = visible.first }
+        }
+        return selectedPanel != nil
+    }
+
+    private func isPreview(_ panel: UIViewController, below focus: UIView, in window: UIWindow) -> Bool {
+        guard let panelView = panel.viewIfLoaded, panelView.window === window,
               !focus.isDescendant(of: panelView) else { return false }
         var ancestor: UIView? = panelView
         while let view = ancestor {

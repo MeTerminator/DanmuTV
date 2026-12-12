@@ -113,13 +113,26 @@ enum PlayerLauncher {
     static func playVideo(_ item: VideoItem) {
         if item.epID > 0 { return playSeason(epID: item.epID) }
         start {
+            // Feed cards often include the first part's CID. Start playurl alongside /view,
+            // but only hand it off once the canonical video and page have been confirmed.
+            var lookup: Task<PlayInfo, Error>?
+            if !item.bvid.isEmpty, item.cid > 0 {
+                lookup = Task { try await API.playInfo(bvid: item.bvid, cid: item.cid) }
+            }
+            defer { lookup?.cancel() }
             var detail = item.bvid.isEmpty ? try await API.videoDetail(aid: item.aid) : try await API.videoDetail(bvid: item.bvid)
+            if detail.redirectEpID > 0 || detail.item.bvid != item.bvid || detail.pages.first?.cid != item.cid {
+                lookup?.cancel()
+                lookup = nil
+            }
             detail.mergeCardIfPartial(item)
             if detail.redirectEpID > 0 {
                 // A 番剧 episode posing as a video: same start, season flow (not a second guarded start).
                 try await startSeason(seasonID: nil, epID: detail.redirectEpID)
             } else {
-                play(PlayRequest(detail: detail, pageIndex: 0, resumeLastPage: true))
+                let request = PlayRequest(detail: detail, pageIndex: 0, resumeLastPage: true)
+                present(PlayerViewController(request: request, initialLookup: lookup))
+                lookup = nil
             }
         }
     }
@@ -304,6 +317,22 @@ struct PlayerInfoPanel: View {
         }
         .padding(.horizontal, Theme.pagePadding)
         .padding(.vertical, Theme.Spacing.m)
+    }
+}
+
+struct NextVideoPanel: View {
+    let title: String
+    let label: String
+    let play: () -> Void
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.l) {
+            Text(title).font(Theme.Font.headline).lineLimit(2)
+            Spacer()
+            Button("播放" + label, systemImage: "forward.end.fill", action: play)
+                .buttonBorderShape(.capsule)
+        }
+        .padding(.horizontal, Theme.pagePadding)
     }
 }
 

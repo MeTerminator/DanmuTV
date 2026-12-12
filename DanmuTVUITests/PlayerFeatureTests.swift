@@ -28,6 +28,28 @@ final class PlayerFeatureTests: RemoteTestCase {
         waitForPlaying()
     }
 
+    func testNextEpisodeTabFollowsDetailAndPlaysOnSelect() {
+        launch("danmutv://season/46585?play=1", settle: 3)
+        XCTAssertTrue(marker.waitForExistence(timeout: 15))
+        waitForPlaying()
+        let first = state()
+        sleep(8)
+        press(.down, wait: 1.5)
+        press(.right)
+        if !app.buttons["查看完整详情"].isHittable { press(.right) }
+        XCTAssertTrue(app.buttons["查看完整详情"].isHittable)
+        press(.right)
+        XCTAssertTrue(app.buttons["播放下一集"].isHittable)
+        XCTAssertEqual(state()["cid"], first["cid"])
+        press(.select)
+        let deadline = Date().addingTimeInterval(20)
+        while marker.exists, state()["cid"] == first["cid"], Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
+        XCTAssertTrue(marker.exists)
+        XCTAssertEqual(state()["id"], first["id"])
+        XCTAssertNotEqual(state()["cid"], first["cid"])
+        waitForPlaying()
+    }
+
     func testBackHidesTransportBarBeforeExiting() {
         play()
         if state()["controls"] != "true" { press(.playPause) }

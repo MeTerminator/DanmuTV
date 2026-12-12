@@ -160,6 +160,22 @@ final class HLSSessionTests: XCTestCase {
         XCTAssertTrue(audio.contains("https://m0/a.m4s"))
     }
 
+    func testStartupPrefetchSharesBothIndexesWithPlayback() async throws {
+        let calls = Calls()
+        let sidx = sidxBytes()
+        let session = HLSSession(selection: selection(mirrors: ["https://m0"]), preferOfficialCDN: false) { url, _ in
+            await calls.add(url.lastPathComponent)
+            return sidx
+        }
+        await session.prefetchStartupIndexes()
+        let prefetched = await calls.urls.sorted()
+        XCTAssertEqual(prefetched, ["a.m4s", "v.m4s"])
+        _ = try await session.mediaPlaylist(named: "v0m0")
+        _ = try await session.mediaPlaylist(named: "am0")
+        let total = await calls.urls.count
+        XCTAssertEqual(total, 2)
+    }
+
     func testSidxFetchedOncePerTrackAcrossMirrorsAndConcurrentRequests() async throws {
         let calls = Calls()
         let sidx = sidxBytes()
