@@ -225,16 +225,7 @@ struct RootView: View {
         case "play":
             let explicitPage = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "p" })?.value.flatMap(Int.init)
-            let page = explicitPage ?? 1
-            Task {
-                do {
-                    let detail = try await API.videoDetail(bvid: bvid)
-                    PlayerLauncher.play(PlayRequest(detail: detail, pageIndex: min(max(0, page - 1), max(0, detail.pages.count - 1)),
-                                                    resumeLastPage: explicitPage == nil))
-                } catch {
-                    PlayerLauncher.showError(error.localizedDescription)
-                }
-            }
+            PlayerLauncher.playVideo(VideoItem(bvid: bvid), page: explicitPage)
         default:
             break
         }

@@ -25,6 +25,8 @@ struct PlayRequest {
     var ownerMid = 0
     var cover: String
     var isChargeOnly: Bool
+    var loadingDetail = false
+    var unknownPageCount = false
     /// PGC season id (0 for UGC).
     var seasonID: Int
     /// PGC season type (sub_type for progress reports).
@@ -73,6 +75,20 @@ struct PlayRequest {
         if season.lastEpisodeID > 0 { pgcResume = (season.lastEpisodeID, season.lastTime) }
     }
 
+    /// Replace archive fields without changing the playing item or its launch context.
+    func withPages(_ detail: VideoDetail, index: Int) -> PlayRequest {
+        var updated = PlayRequest(detail: detail, pageIndex: index)
+        updated.launchedFromDetail = launchedFromDetail
+        updated.castQuality = castQuality
+        updated.startAt = startAt
+        updated.loadingDetail = detail.isPartial
+        if detail.isPartial || updated.title.isEmpty { updated.title = title }
+        if updated.ownerName.isEmpty { updated.ownerName = ownerName }
+        if updated.ownerMid == 0 { updated.ownerMid = ownerMid }
+        if updated.cover.isEmpty { updated.cover = cover }
+        return updated
+    }
+
     var current: Entry { entries[min(max(0, pageIndex), max(0, entries.count - 1))] }
     var isPGC: Bool { seasonID > 0 }
     var aid: Int { current.aid }
@@ -80,8 +96,12 @@ struct PlayRequest {
     var cid: Int { entries.isEmpty ? 0 : current.cid }
     var epID: Int { current.epID }
     var hasNextPage: Bool { pageIndex + 1 < entries.count }
-    var displayTitle: String { entries.count > 1 || isPGC ? current.title : title }
+    var displayTitle: String {
+        let value = entries.count > 1 || isPGC ? current.title : title
+        return value.isEmpty ? (loadingDetail ? "正在加载…" : bvid) : value
+    }
     var infoDescription: String {
+        if loadingDetail { return "正在加载视频详情…" }
         guard synopsis.isEmpty || synopsis == "-" else { return synopsis }
         return displayTitle.isEmpty ? "暂无简介" : displayTitle
     }
@@ -103,37 +123,130 @@ enum PlayerLauncher {
     static func play(_ request: PlayRequest, fromDetail: Bool = false) {
         var request = request
         request.launchedFromDetail = fromDetail
-        present(PlayerViewController(request: request))
+        let lookup = fromDetail ? takeLookup(bvid: request.bvid, cid: request.cid, epID: request.epID) : nil
+        present(PlayerViewController(request: request, initialLookup: lookup))
     }
 
-    /// A start already in progress (detail / season fetch); a second press while it runs is ignored.
+    private struct Target: Equatable {
+        let account: Account?
+        let id: String
+        let cid: Int
+        var epID = 0
+
+        func playInfo() async throws -> PlayInfo {
+            epID > 0 ? try await API.pgcPlayInfo(epID: epID, cid: cid) : try await API.playInfo(bvid: id, cid: cid)
+        }
+    }
+
+    private static let pageLists = PlaybackPrefetch<Target, VideoDetail>()
+    private static let streams = PlaybackPrefetch<Target, PlayInfo>()
+    private static var history: (key: Target, task: Task<JSON?, Never>)?
+    private static var focusID: UUID?
+
+    private static func cancelPrefetch() {
+        pageLists.cancel()
+        streams.cancel()
+        history?.task.cancel()
+        history = nil
+    }
+
+    enum Candidate {
+        case card(VideoItem)
+        case detail(PlayRequest)
+    }
+
+    /// Called by a focus-bound SwiftUI task. Only fetch metadata, never media or progress.
+    static func prefetch(_ candidate: Candidate) async {
+        if case let .card(item) = candidate, item.epID > 0 || item.liveRoomID > 0 { return }
+        do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+        guard !Task.isCancelled, !starting, CastReceiver.shared.player == nil else { return }
+        let token = UUID()
+        focusID = token
+        cancelPrefetch()
+        defer {
+            if focusID == token {
+                cancelPrefetch()
+                focusID = nil
+            }
+        }
+        let account = BiliClient.shared.currentAccount
+        switch candidate {
+        case let .detail(request):
+            warmLookup(bvid: request.bvid, cid: request.cid, epID: request.epID, account: account)
+        case let .card(item):
+            let bvid = item.playbackBVID
+            guard !bvid.isEmpty else { return }
+            if item.cid > 0 {
+                warmLookup(bvid: bvid, cid: item.cid, epID: 0, account: account)
+                if account != nil, AppSettings.shared.resumePlayback {
+                    let key = Target(account: account, id: bvid, cid: item.cid)
+                    history = (key, Task { try? await API.playerInfo(bvid: bvid, cid: item.cid) })
+                }
+            } else {
+                let task = pageLists.warm(Target(account: account, id: bvid, cid: 0)) { try await API.playbackPages(bvid: bvid) }
+                Task {
+                    guard let pages = try? await task.value, focusID == token, !starting,
+                          pages.redirectEpID == 0, let first = pages.pages.first,
+                          account == BiliClient.shared.currentAccount else { return }
+                    warmLookup(bvid: bvid, cid: first.cid, epID: 0, account: account)
+                }
+            }
+        }
+        // Expire signed URLs and resume data even if the remote stays idle.
+        try? await Task.sleep(for: .seconds(20))
+    }
+
+    private static func warmLookup(bvid: String, cid: Int, epID: Int, account: Account?) {
+        guard cid > 0, epID > 0 || !bvid.isEmpty else { return }
+        let key = Target(account: account, id: bvid, cid: cid, epID: epID)
+        _ = streams.warm(key) { try await key.playInfo() }
+    }
+
+    private static func takeLookup(bvid: String, cid: Int, epID: Int = 0) -> Task<PlayInfo, Error>? {
+        let key = Target(account: BiliClient.shared.currentAccount, id: bvid, cid: cid, epID: epID)
+        return streams.take(key) { try await key.playInfo() }
+    }
+
+    /// A start already in progress (page list / season fetch); ignore repeated presses.
     private static var starting = false
 
-    /// Plays a video straight from a card or the stage (resuming the last page), fetching its detail first.
-    static func playVideo(_ item: VideoItem) {
+    /// Start playurl immediately for a known CID. Only a missing CID or explicit page
+    /// number needs a lightweight page list before we can ask for audio and video.
+    static func playVideo(_ item: VideoItem, page: Int? = nil, fromDetail: Bool = false) {
         if item.epID > 0 { return playSeason(epID: item.epID) }
         start {
-            // Feed cards often include the first part's CID. Start playurl alongside /view,
-            // but only hand it off once the canonical video and page have been confirmed.
-            var lookup: Task<PlayInfo, Error>?
-            if !item.bvid.isEmpty, item.cid > 0 {
-                lookup = Task { try await API.playInfo(bvid: item.bvid, cid: item.cid) }
-            }
-            defer { lookup?.cancel() }
-            var detail = item.bvid.isEmpty ? try await API.videoDetail(aid: item.aid) : try await API.videoDetail(bvid: item.bvid)
-            if detail.redirectEpID > 0 || detail.item.bvid != item.bvid || detail.pages.first?.cid != item.cid {
-                lookup?.cancel()
-                lookup = nil
-            }
-            detail.mergeCardIfPartial(item)
-            if detail.redirectEpID > 0 {
-                // A 番剧 episode posing as a video: same start, season flow (not a second guarded start).
-                try await startSeason(seasonID: nil, epID: detail.redirectEpID)
+            let bvid = item.playbackBVID
+            guard !bvid.isEmpty else { throw BiliError.invalidResponse }
+            let seed = page == nil ? item.playbackSeed : nil
+            var detail: VideoDetail
+            if let seed {
+                detail = seed
             } else {
-                let request = PlayRequest(detail: detail, pageIndex: 0, resumeLastPage: true)
-                present(PlayerViewController(request: request, initialLookup: lookup))
-                lookup = nil
+                let key = Target(account: BiliClient.shared.currentAccount, id: bvid, cid: 0)
+                if let pending = pageLists.take(key, retry: { try await API.playbackPages(bvid: bvid) }) {
+                    detail = try await pending.value
+                } else {
+                    detail = try await API.playbackPages(bvid: bvid)
+                }
+                if detail.redirectEpID > 0 {
+                    return try await startSeason(seasonID: nil, epID: detail.redirectEpID)
+                }
+                detail.mergeCardIfPartial(item)
             }
+            guard !detail.pages.isEmpty else { throw BiliError.invalidResponse }
+            let index = min(max(1, page ?? 1), detail.pages.count) - 1
+            var request = PlayRequest(detail: detail, pageIndex: index, resumeLastPage: page == nil)
+            request.launchedFromDetail = fromDetail
+            request.loadingDetail = detail.isPartial
+            request.unknownPageCount = seed != nil
+            let cid = request.cid
+            let lookup = takeLookup(bvid: bvid, cid: cid) ?? Task(priority: .userInitiated) {
+                try await API.playInfo(bvid: bvid, cid: cid)
+            }
+            let key = Target(account: BiliClient.shared.currentAccount, id: bvid, cid: cid)
+            let resume = seed != nil && history?.key == key ? history?.task : nil
+            if resume != nil { history = nil }
+            present(PlayerViewController(request: request, initialLookup: lookup, initialHistory: resume))
         }
     }
 
@@ -274,6 +387,7 @@ extension VideoDetail {
     mutating func mergeCardIfPartial(_ card: VideoItem) {
         guard isPartial, !card.title.isEmpty else { return }
         var merged = card
+        merged.bvid = item.bvid
         merged.cid = item.cid
         merged.duration = item.duration
         item = merged
@@ -294,6 +408,7 @@ struct PlayerInfoPanel: View {
     let title: String
     let subtitle: String
     var cover = ""
+    var loading = false
     let actions: VideoActions?
     let openDetail: () -> Void
 
@@ -311,7 +426,12 @@ struct PlayerInfoPanel: View {
             }
             .frame(maxWidth: 700, alignment: .leading)
             Spacer()
-            if let actions {
+            if loading {
+                HStack(spacing: 16) {
+                    ProgressView()
+                    Text("正在加载详情…").font(Theme.Font.meta).foregroundStyle(.secondary)
+                }
+            } else if let actions {
                 VideoActionRow(actions: actions, compact: true)
             }
         }

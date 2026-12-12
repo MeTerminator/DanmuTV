@@ -116,6 +116,10 @@ struct SeasonDetailView: View {
                 HStack(alignment: .top, spacing: Theme.Spacing.m) {
                     PrimaryButton(title: playTitle(s), systemImage: "play.fill") { play(s, episodes: s.episodes, index: targetIndex(s)) }
                         .focused($playFocused)
+                        .task(id: playFocused && !s.episodes.isEmpty ? targetIndex(s) : nil) {
+                            guard playFocused, !s.episodes.isEmpty else { return }
+                            await PlayerLauncher.prefetch(.detail(PlayRequest(season: s, episodes: s.episodes, index: targetIndex(s))))
+                        }
                         .disabled(s.episodes.isEmpty)
 
                     ActionButton(title: following ? "已追番" : "追番", systemImage: following ? "heart.fill" : "heart", isOn: following) {

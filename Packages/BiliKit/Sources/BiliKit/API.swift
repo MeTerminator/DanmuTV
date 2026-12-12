@@ -111,7 +111,22 @@ public enum API {
         if let detail = try? VideoDetail(await client.get("https://api.bilibili.com/x/web-interface/wbi/view", params, sign: .wbi)["data"]) {
             return detail
         }
+        return try await pageList(params)
+    }
+
+    /// Resolve missing CIDs without waiting for descriptions, stats and collections.
+    public static func playbackPages(bvid: String) async throws -> VideoDetail {
+        do {
+            return try await pageList(["bvid": bvid])
+        } catch {
+            try Task.checkCancellation()
+            return try await videoDetail(bvid: bvid)
+        }
+    }
+
+    private static func pageList(_ params: [String: String]) async throws -> VideoDetail {
         let pages = try await client.get("https://api.bilibili.com/x/player/pagelist", params)["data"]
+        guard pages[0]["cid"].intValue > 0 else { throw BiliError.invalidResponse }
         // Opened by aid (投屏): the bvid is needed later (playurl, history), and it's derived from the aid.
         let aid = params["aid"].flatMap(Int.init) ?? params["bvid"].flatMap(BVID.aid(from:)) ?? 0
         let bvid = params["bvid"] ?? (aid > 0 ? BVID.bvid(from: aid) : "")

@@ -23,6 +23,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         set { phase.target.request = newValue }
     }
     private var loadTask: Task<Void, Never>?
+    private var detailTask: Task<Void, Never>?
     /// Strongly held for the item it serves (AVAssetResourceLoader keeps its delegate weakly).
     private var loader: DashResourceLoader?
     private var playInfo: PlayInfo?
@@ -42,6 +43,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     /// The display manager the criteria were set on, so they can be cleared even after the window is gone.
     private weak var displayManager: AVDisplayManager?
     private var timeObserver: Any?
+    private var startupObservations: [NSKeyValueObservation] = []
     private var itemObservations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var failureObserver: NSObjectProtocol?
@@ -120,8 +122,11 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private var initialLookup: Task<PlayInfo, Error>?
 
-    init(request: PlayRequest, initialLookup: Task<PlayInfo, Error>? = nil) {
+    private var initialHistory: Task<JSON?, Never>?
+
+    init(request: PlayRequest, initialLookup: Task<PlayInfo, Error>? = nil, initialHistory: Task<JSON?, Never>? = nil) {
         self.initialLookup = initialLookup
+        self.initialHistory = initialHistory
         manualQuality = request.castQuality ?? (Self.temporaryTracks ? nil : AppSettings.shared.preferredQuality)
         manualAudio = Self.temporaryTracks ? nil : AppSettings.shared.preferredAudio
         phase = .starting(PlaybackTarget(request: request, story: nil))
@@ -259,6 +264,8 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         guard !tornDown else { return }
         tornDown = true
         initialLookup?.cancel()
+        initialHistory?.cancel()
+        detailTask?.cancel()
         debugTimer?.invalidate()
         debugTimer = nil
         loadTask?.cancel()
@@ -302,6 +309,18 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             var lookup = initialLookup
             initialLookup = nil
             defer { lookup?.cancel() }
+            // A card may not tell us whether this is multi-part. Overlap the resume
+            // lookup with playurl and DASH preparation, and reuse it for subtitles.
+            let needsHistory = request.resumeLastPage && request.unknownPageCount &&
+                AppSettings.shared.resumePlayback && BiliClient.shared.currentAccount != nil
+            var historyTask = initialHistory
+            initialHistory = nil
+            if needsHistory, historyTask == nil {
+                historyTask = Task { [bvid = request.bvid, cid = request.cid] in
+                    try? await API.playerInfo(bvid: bvid, cid: cid)
+                }
+            }
+            defer { historyTask?.cancel() }
             let info: PlayInfo
             var pageInfo: JSON?
             if switchingTrack, let cached = playInfo {
@@ -328,6 +347,10 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             }
             try Task.checkCancellation()
             request.resumeLastPage = false
+            if request.loadingDetail, info.isPreview {
+                if await resolvePlaybackException() { return }
+                try Task.checkCancellation()
+            }
             if request.isChargeOnly, info.isPreview {
                 showChargeNotice()
                 rollBackSwitch()
@@ -339,6 +362,21 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             }
             let (item, newLoader) = try await makeItem(info)
             try Task.checkCancellation()
+
+            if needsHistory, let historyTask {
+                pageInfo = await historyTask.value
+                try Task.checkCancellation()
+                let last = pageInfo?["last_play_cid"].intValue ?? 0
+                if last > 0, last != request.cid,
+                   let pages = try? await API.playbackPages(bvid: request.bvid),
+                   let index = pages.pages.firstIndex(where: { $0.cid == last }) {
+                    try Task.checkCancellation()
+                    request = request.withPages(pages, index: index)
+                    startLoading(.resume)
+                    return
+                }
+                try Task.checkCancellation()
+            }
 
             var position: Double?
             switch start {
@@ -396,28 +434,37 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             attach(item, loader: newLoader)
             applyManualDisplayCriteria()
             applySkipMarkers(to: item)
-            if isNewPage {
-                extrasCID = request.cid
-                loadPageExtras(item: item, pageInfo: pageInfo)
-                updateInfoPanel()
-            } else {
-                // Same page, new item (quality switch / recovery): keep danmaku and subtitles as they are.
-                applySkipMarkers(to: item)
-            }
             if let position, position.isFinite, position > 0 {
                 let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
                 await player?.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
                 try Task.checkCancellation()
             }
             positioningItem = nil
-            if stayPaused { player?.pause() } else { player?.play() }
+            if stayPaused {
+                player?.pause()
+            } else {
+                player?.play()
+                if !switchingTrack { accelerateStartup(of: item) }
+            }
+            if isNewPage {
+                extrasCID = request.cid
+                relatedNext = nil
+                updateInfoPanel()
+                loadPageExtras(item: item, pageInfo: pageInfo)
+            }
             updateMenus()
-            if let artwork = await artworkItem() {
+            if request.loadingDetail {
+                loadDetail()
+            } else if let artwork = await artworkItem() {
                 try Task.checkCancellation()
                 item.externalMetadata.append(artwork)
             }
         } catch {
             guard !BiliClient.isCancellation(error), !Task.isCancelled else { return }
+            if request.loadingDetail, phase.attached == nil, case BiliError.api = error {
+                if await resolvePlaybackException() { return }
+                guard !Task.isCancelled else { return }
+            }
             // Read before rolling back: the reason belongs to what failed to load.
             if request.isChargeOnly, case BiliError.api = error {
                 showChargeNotice()
@@ -453,7 +500,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             let asset = AVURLAsset(url: DashResourceLoader.masterURL, options: headers)
             asset.resourceLoader.setDelegate(loader, queue: loader.queue)
             // Prime the same cache AVPlayer reads, without delaying attachment on a slow mirror.
-            Task { [session = loader.session] in await session.prefetchStartupIndexes() }
+            Task(priority: .userInitiated) { [session = loader.session] in await session.prefetchStartupIndexes() }
             // HDR/DV attributes come from the files' init segments (a few KB each).
             await loader.session.prepare()
             Log.player.info("DASH \(selection.videos.map(\.id), privacy: .public) codec \(selection.videos[0].codecs, privacy: .public), \(loader.session.mirrors) mirror(s)")
@@ -469,12 +516,68 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private func makeItem(_ asset: AVURLAsset) -> AVPlayerItem {
         let item = AVPlayerItem(asset: asset)
+        updateMetadata(item)
+        return item
+    }
+
+    private func updateMetadata(_ item: AVPlayerItem) {
         item.externalMetadata = [
             Self.metadataItem(.commonIdentifierTitle, request.displayTitle as NSString),
             Self.metadataItem(.commonIdentifierDescription, request.infoDescription as NSString),
             Self.metadataItem(.iTunesMetadataTrackSubTitle, (request.entries.count > 1 || request.isPGC ? request.title : request.ownerName) as NSString),
         ]
-        return item
+    }
+
+    /// Only a denied/preview stream needs full archive information before playback.
+    private func resolvePlaybackException() async -> Bool {
+        guard let detail = try? await API.videoDetail(bvid: request.bvid), !Task.isCancelled, !tornDown else { return false }
+        if detail.redirectEpID > 0 {
+            PlayerLauncher.playSeason(epID: detail.redirectEpID)
+            return true
+        }
+        if detail.isChargeOnly {
+            showChargeNotice()
+            rollBackSwitch()
+            return true
+        }
+        // A stale card CID can fail even though the archive itself is still available.
+        if !detail.pages.isEmpty, !detail.pages.contains(where: { $0.cid == request.cid }) {
+            request = request.withPages(detail, index: 0)
+            startLoading(.resume)
+            return true
+        }
+        return false
+    }
+
+    private func loadDetail() {
+        detailTask?.cancel()
+        let (bvid, cid) = (request.bvid, request.cid)
+        detailTask = Task(priority: .utility) { [weak self] in
+            let detail = try? await API.videoDetail(bvid: bvid)
+            guard let self, !Task.isCancelled, !self.tornDown, !self.isSwitchingPage,
+                  self.request.loadingDetail, self.request.bvid == bvid, self.request.cid == cid,
+                  let item = self.player?.currentItem else { return }
+            if let detail, detail.redirectEpID > 0 {
+                PlayerLauncher.playSeason(epID: detail.redirectEpID)
+                return
+            }
+            if let detail, let index = detail.playbackPageIndex(bvid: bvid, cid: cid) {
+                self.request = self.request.withPages(detail, index: index)
+            }
+            // Keep the card's fields on a network failure, without a permanent spinner.
+            self.request.loadingDetail = false
+            self.updateMetadata(item)
+            self.updateInfoPanel()
+            if self.attachedItemEnded, self.request.hasNextPage, AppSettings.shared.autoPlayNext, self.story == nil {
+                self.playNext()
+                return
+            }
+            self.loadRelatedNext(playWhenFound: self.attachedItemEnded)
+            self.loadSponsorSegments()
+            if let artwork = await self.artworkItem(), !Task.isCancelled, self.player?.currentItem === item {
+                item.externalMetadata.append(artwork)
+            }
+        }
     }
 
     /// HDR only when the device/display path can show it and SDR isn't forced.
@@ -529,6 +632,9 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             rateObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
                 Task { @MainActor in
                     guard let self else { return }
+                    if player.timeControlStatus != .waitingToPlayAtSpecifiedRate {
+                        self.startupObservations = []
+                    }
                     if player.timeControlStatus != .playing {
                         self.missingHDRFrameSince = nil
                         self.hdrFrames = HDRFrameMonitor()
@@ -582,7 +688,42 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         }
     }
 
+    /// Skip AVPlayer's extra stall-prevention wait only on the first buffered start.
+    /// Leave subsequent pauses, seeks and rebuffering to the system.
+    private func accelerateStartup(of item: AVPlayerItem) {
+        guard let player, player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+        // The first playable range and the waiting reason can change in either order.
+        startupObservations = [
+            item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] item, _ in
+                Task { @MainActor in self?.startIfBuffered(item) }
+            },
+            player.observe(\.reasonForWaitingToPlay, options: [.new]) { [weak self, weak item] _, _ in
+                Task { @MainActor in
+                    if let item { self?.startIfBuffered(item) }
+                }
+            },
+        ]
+        startIfBuffered(item)
+    }
+
+    private func startIfBuffered(_ item: AVPlayerItem) {
+        guard !startupObservations.isEmpty, let player, player.currentItem === item,
+              player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+              player.reasonForWaitingToPlay == .toMinimizeStalls,
+              item.status == .readyToPlay, !item.isPlaybackBufferEmpty else { return }
+        let now = item.currentTime()
+        let rate = player.rate
+        // Require one second of continuous playback at the selected speed, including after a resume seek.
+        guard rate > 0, item.loadedTimeRanges.contains(where: {
+            let range = $0.timeRangeValue
+            return range.containsTime(now) && (range.end - now).seconds >= Double(rate)
+        }) else { return }
+        startupObservations = []
+        player.playImmediately(atRate: rate)
+    }
+
     private func teardownItem() {
+        startupObservations = []
         itemObservations = []
         if let errorLogObserver { NotificationCenter.default.removeObserver(errorLogObserver) }
         errorLogObserver = nil
@@ -750,7 +891,10 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         relatedNext = nil
         relatedTask?.cancel()
         relatedTask = Task { [weak self] in
-            let detail = try? await API.videoDetail(bvid: item.bvid)
+            let seed = item.playbackSeed
+            var detail: VideoDetail?
+            if let seed { detail = seed }
+            else if item.epID == 0 { detail = try? await API.playbackPages(bvid: item.playbackBVID) }
             guard let self, !Task.isCancelled else { return }
             // A reload meanwhile (quality, recovery) attached the current video again: that's what plays now, and
             // something else may follow it.
@@ -759,7 +903,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                 return
             }
             // Missing, or a 番剧 episode (needs the season flow): stop here as if nothing followed.
-            guard let detail, detail.redirectEpID == 0, !detail.pages.isEmpty else {
+            guard var detail, detail.redirectEpID == 0, !detail.pages.isEmpty else {
                 self.overlay.showToast("无法播放：\(item.title)")
                 // Another related video may follow instead (never this one again).
                 self.playedVideos.insert(item.bvid)
@@ -771,7 +915,11 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                 return
             }
             self.endStory()
-            self.beginSwitch(to: PlaybackTarget(request: PlayRequest(detail: detail, pageIndex: 0, resumeLastPage: true), story: nil))
+            detail.mergeCardIfPartial(item)
+            var next = PlayRequest(detail: detail, pageIndex: 0, resumeLastPage: true)
+            next.loadingDetail = detail.isPartial
+            next.unknownPageCount = seed != nil
+            self.beginSwitch(to: PlaybackTarget(request: next, story: nil))
             self.sponsorSkips = (0, [])
             self.startLoading(.resume)
         }
@@ -787,6 +935,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     /// Not switching (a failed quality change or recovery, or nothing attached yet): nothing to undo.
     private func rollBackSwitch() {
         guard phase.rollBack() != nil else { return }
+        if request.loadingDetail { loadDetail() }
         // A module only switches once it has ended: its choices again. (Other switches never happen in a story.)
         awaitingStoryChoice = story != nil
         updateContextualActions(upNext: false)
@@ -1244,13 +1393,20 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     /// Keep quick actions available when moving down into the panel.
     private func updateInfoPanel() {
-        let actions = request.aid > 0 ? VideoActions(aid: request.aid, bvid: request.bvid, ownerMid: request.ownerMid) : nil
-        let panel = UIHostingController(rootView: PlayerInfoPanel(title: request.displayTitle,
-                                                                  subtitle: request.entries.count > 1 || request.isPGC ? request.title : request.ownerName,
-                                                                  cover: request.cover, actions: actions,
-                                                                  openDetail: { [weak self] in self?.openDetail() })
+        let actions = !request.loadingDetail && request.aid > 0 ? VideoActions(aid: request.aid, bvid: request.bvid, ownerMid: request.ownerMid) : nil
+        let content = AnyView(PlayerInfoPanel(title: request.displayTitle,
+                                              subtitle: request.entries.count > 1 || request.isPGC ? request.title : request.ownerName,
+                                              cover: request.cover, loading: request.loadingDetail, actions: actions,
+                                              openDetail: { [weak self] in self?.openDetail() })
             .environment(AccountStore.shared)
             .tint(Theme.accent))
+        if let panel = customInfoViewControllers.first as? UIHostingController<AnyView> {
+            panel.rootView = content
+            if customInfoViewControllers.count > 1 { customInfoViewControllers = [panel] }
+            updateNextPanel(upNext: false)
+            return
+        }
+        let panel = UIHostingController(rootView: content)
         panel.title = "详情"
         panel.preferredContentSize = CGSize(width: 0, height: 300)
         customInfoViewControllers = [panel]
@@ -1282,20 +1438,11 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     // MARK: Danmaku, subtitles, chapters
 
-    /// Per-page extras that don't block playback.
-    private func loadPageExtras(item: AVPlayerItem, pageInfo: JSON?) {
-        loadRelatedNext()
-        overlay.load(cid: request.cid, accountRules: AccountDanmakuRules.cached)
-        appliedRuleCount = AccountDanmakuRules.cached.count
-        loadHeat()
-        chapterGroups = []
-        subtitles = []
-        selectedSubtitle = nil
-        subtitleTask?.cancel()
+    private func loadSponsorSegments() {
         let (bvid, cid) = (request.bvid, request.cid)
         // Sponsor segments load on their own so a slow lookup never delays subtitles/chapters.
         if AppSettings.shared.skipSponsorSegments, !request.isPGC {
-            let multiPart = request.entries.count > 1
+            let multiPart = request.unknownPageCount || request.entries.count > 1
             Task { [weak self] in
                 guard let segments = try? await API.sponsorSegments(bvid: bvid, cid: cid, multiPart: multiPart), !segments.isEmpty,
                       let self, self.extrasCID == cid else { return }
@@ -1305,6 +1452,22 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                 Log.player.info("\(segments.count) sponsor segment(s)")
             }
         }
+    }
+
+    /// Per-page extras that don't block playback.
+    private func loadPageExtras(item: AVPlayerItem, pageInfo: JSON?) {
+        if !request.loadingDetail {
+            loadRelatedNext()
+            loadSponsorSegments()
+        }
+        overlay.load(cid: request.cid, accountRules: AccountDanmakuRules.cached)
+        appliedRuleCount = AccountDanmakuRules.cached.count
+        loadHeat()
+        chapterGroups = []
+        subtitles = []
+        selectedSubtitle = nil
+        subtitleTask?.cancel()
+        let (bvid, cid) = (request.bvid, request.cid)
         subtitleTask = Task { [weak self] in
             await AccountDanmakuRules.refreshIfNeeded()
             if let self, self.extrasCID == cid, AccountDanmakuRules.cached.count != self.appliedRuleCount {

@@ -43,6 +43,22 @@ public struct VideoItem: Identifiable, Hashable, Sendable {
         self.badge = badge
     }
 
+    public var playbackBVID: String {
+        bvid.isEmpty && aid > 0 ? BVID.bvid(from: aid) : bvid
+    }
+
+    /// A feed card can identify a playable track before the full archive is fetched.
+    public var playbackSeed: VideoDetail? {
+        let id = playbackBVID
+        guard !id.isEmpty, cid > 0, epID == 0, liveRoomID == 0 else { return nil }
+        var seed = VideoDetail(JSON([String: Any]()))
+        seed.item = self
+        seed.item.bvid = id
+        seed.pages = [VideoPage(cid: cid, page: 1, part: title, duration: duration)]
+        seed.isPartial = true
+        return seed
+    }
+
     /// Parses any archive-like object. Field names differ per endpoint, so each is tried in turn.
     public init(archive j: JSON) {
         let owner = j["owner"].exists ? j["owner"] : j["upper"]
@@ -83,6 +99,12 @@ public struct VideoPage: Identifiable, Hashable, Sendable {
 }
 
 public struct VideoDetail: Sendable {
+    /// Late archive metadata must describe the track that is actually playing.
+    public func playbackPageIndex(bvid: String, cid: Int) -> Int? {
+        guard item.bvid == bvid, !bvid.isEmpty, cid > 0, redirectEpID == 0 else { return nil }
+        return pages.firstIndex { $0.cid == cid }
+    }
+
     public var item: VideoItem
     public var desc: String
     public var tname: String

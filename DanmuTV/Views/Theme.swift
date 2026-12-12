@@ -444,6 +444,9 @@ struct VideoCard: View {
             .modifier(VideoCardMenu(item: item, showsOwner: showsOwner))
             .focused($focused)
             .ambient(item.cover, when: focused)
+            .task(id: focused ? item.id : nil) {
+                if focused { await PlayerLauncher.prefetch(.card(item)) }
+            }
 
             CardCaption(title: item.title, isFocused: focused) {
                 HStack(spacing: 12) {
@@ -695,6 +698,11 @@ struct Stage<Value: Hashable>: View {
             }
             .animation(Theme.crossfade, value: current)
             .defaultFocus($focus, .play)
+            .task(id: focus != nil && focus != .detail ? entry.id : nil) {
+                if focus != nil, focus != .detail, let item = entry.value as? VideoItem {
+                    await PlayerLauncher.prefetch(.card(item))
+                }
+            }
             .focusSection()
             .onChange(of: focus) { before, now in
                 // Arriving from outside (tab bar, shelves): the focus engine picks by geometry, often the strip

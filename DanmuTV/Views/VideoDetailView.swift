@@ -83,7 +83,7 @@ private struct UGCDetailView: View {
                 .accessibilityLabel(shown.ownerName)
             }
 
-            Text(shown.title)
+            Text(shown.title.isEmpty && detail == nil ? "正在加载…" : shown.title)
                 .font(Theme.Font.hero)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -91,7 +91,12 @@ private struct UGCDetailView: View {
 
             metadata(shown)
 
-            if let detail, detail.isPartial {
+            if detail == nil, error == nil {
+                HStack(spacing: 16) {
+                    ProgressView()
+                    Text("正在加载详情…").font(Theme.Font.meta).foregroundStyle(Theme.textSecondary)
+                }
+            } else if let detail, detail.isPartial {
                 Label("详情暂时无法加载（B 站风控限制），仍可正常播放", systemImage: "exclamationmark.shield")
                     .font(Theme.Font.caption).foregroundStyle(.orange)
             } else if let detail {
@@ -131,6 +136,10 @@ private struct UGCDetailView: View {
                 .buttonStyle(ActionButtonStyle())
                 .accessibilityLabel("播放")
                 .focused($playFocused)
+                .task(id: playFocused ? detail?.pages.first?.cid : nil) {
+                    guard playFocused, let detail, !detail.pages.isEmpty else { return }
+                    await PlayerLauncher.prefetch(.detail(PlayRequest(detail: detail, pageIndex: 0)))
+                }
                 if let actions, detail?.isPartial != true {
                     VideoActionRow(actions: actions, shareURL: API.shareURL(bvid: shown.bvid))
                 }
@@ -210,7 +219,11 @@ private struct UGCDetailView: View {
     }
 
     private func play(pageIndex: Int, resumeLastPage: Bool = false) {
-        guard let detail else { return }
+        guard let detail, !detail.pages.isEmpty else {
+            PlayerLauncher.playVideo(item, fromDetail: true)
+            return
+        }
+        if detail.redirectEpID > 0 { return PlayerLauncher.playSeason(epID: detail.redirectEpID) }
         // Charge-only videos are still attempted (the user may have paid); the player
         // explains instead of showing a raw error if the stream is refused.
         PlayerLauncher.play(PlayRequest(detail: detail, pageIndex: pageIndex, resumeLastPage: resumeLastPage), fromDetail: true)
