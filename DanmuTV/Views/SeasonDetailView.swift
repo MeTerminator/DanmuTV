@@ -199,7 +199,7 @@ struct SeasonDetailView: View {
 
     private func play(_ s: Season, episodes: [Episode], index: Int) {
         openedEpisode = nil
-        PlayerLauncher.play(PlayRequest(season: s, episodes: episodes, index: index))
+        PlayerLauncher.play(PlayRequest(season: s, episodes: episodes, index: index), fromDetail: true)
     }
 
     private func toggleFollow(_ s: Season) async {

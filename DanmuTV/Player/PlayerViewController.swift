@@ -38,6 +38,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private var showsDebug = false
     private var debugTimer: Timer?
     private var errorLogObserver: NSObjectProtocol?
+    private var displayPlan: DisplayPlan?
     /// The display manager the criteria were set on, so they can be cleared even after the window is gone.
     private weak var displayManager: AVDisplayManager?
     private var timeObserver: Any?
@@ -77,7 +78,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private var skipped: Set<SkipRange> = []
     /// Sponsor segments and the page they belong to (kept across quality switches of that page).
     private var sponsorSkips: (cid: Int, ranges: [SkipRange]) = (0, [])
-    private var actionsModel: VideoActions?
+    private let detailSelect = DetailSelectRecognizer()
     private var pendingSkip: SkipRange?
     /// 播完自动播放相关推荐: what follows when this video (its last part) ends.
     private var relatedNext: VideoItem?
@@ -112,7 +113,6 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        appliesPreferredDisplayCriteriaAutomatically = false
         allowsPictureInPicturePlayback = true
         Log.player.info("picture in picture supported: \(AVPictureInPictureController.isPictureInPictureSupported())")
         #if DEBUG
@@ -157,6 +157,9 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         hold.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
         hold.minimumPressDuration = 0.5
         view.addGestureRecognizer(hold)
+        detailSelect.addTarget(self, action: #selector(openDetail))
+        detailSelect.require(toFail: hold)
+        view.addGestureRecognizer(detailSelect)
         CastReceiver.shared.player = self
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "debugPanel") { setDebug(true) }
@@ -179,7 +182,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // Back from 画中画: the TV's output mode was handed back when the player left the screen.
-        if playInfo != nil { applyDisplayPlan() }
+        applyManualDisplayCriteria()
         if awaitingStoryChoice { showStoryChoices() }
     }
 
@@ -191,7 +194,6 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private func resetDisplayMode() {
         (displayManager ?? view.window?.avDisplayManager)?.preferredDisplayCriteria = nil
-        appliesPreferredDisplayCriteriaAutomatically = false
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -325,7 +327,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             }
             let stayPaused = switchingAudio && player?.timeControlStatus == .paused
             attach(item, loader: newLoader)
-            applyDisplayPlan()
+            applyManualDisplayCriteria()
             applySkipMarkers(to: item)
             if isNewPage {
                 extrasCID = request.cid
@@ -426,6 +428,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         teardownItem()
         loader = newLoader
         phase.attach()
+        prepareDisplayPlan()
         if let player {
             player.replaceCurrentItem(with: item)
         } else {
@@ -767,25 +770,33 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     /// 匹配动态范围和帧率: automatic from the stream, or explicit criteria for a fixed output
     /// rate / forced SDR; or leave the TV alone.
-    private func applyDisplayPlan() {
+    private func prepareDisplayPlan() {
         let settings = AppSettings.shared
         let top = loader?.selection.videos.first
         let range = loader.map { $0.session.attributes(variant: 0).range } ?? "SDR"
-        let isDV = loader.map { $0.session.isDolbyVision(variant: 0) } ?? false
         let plan = DisplayPlan.make(mode: settings.displayMatchMode, contentRange: range,
                                     contentFrameRate: top?.frameRate ?? 0, forcedRefreshRate: settings.forcedRefreshRate,
                                     forceSDR: settings.forceSDR)
-        appliesPreferredDisplayCriteriaAutomatically = plan.automatic
-        guard let manager = view.window?.avDisplayManager else { return }
+        displayPlan = plan
+        Log.player.info("display plan: auto=\(plan.automatic) rate=\(plan.manualRefreshRate ?? 0) range=\(plan.manualRange, privacy: .public)")
+        // AVKit forbids changing automatic matching with a full-screen item attached.
+        if appliesPreferredDisplayCriteriaAutomatically != plan.automatic {
+            player?.replaceCurrentItem(with: nil)
+            appliesPreferredDisplayCriteriaAutomatically = plan.automatic
+        }
+    }
+
+    private func applyManualDisplayCriteria() {
+        guard let plan = displayPlan, !plan.automatic, let manager = view.window?.avDisplayManager else { return }
+        let isDV = loader.map { $0.session.isDolbyVision(variant: 0) } ?? false
         displayManager = manager
         if let rate = plan.manualRefreshRate,
            let criteria = Self.displayCriteria(refreshRate: rate, range: plan.manualRange, dolbyVision: isDV && plan.manualRange != "SDR")
         {
             manager.preferredDisplayCriteria = criteria
-        } else if !plan.automatic {
+        } else {
             manager.preferredDisplayCriteria = nil
         }
-        Log.player.info("display plan: auto=\(plan.automatic) rate=\(plan.manualRefreshRate ?? 0) range=\(plan.manualRange, privacy: .public)")
     }
 
     private static func displayCriteria(refreshRate: Double, range: String, dolbyVision: Bool) -> AVDisplayCriteria? {
@@ -1067,17 +1078,30 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         }
     }
 
-    /// 向下轻扫唤起视频详情: title and like / coin / favourite / follow without leaving playback.
+    @objc private func openDetail() {
+        guard !tornDown, !isSwitchingPage, !isBeingDismissed else { return }
+        let current = request
+        PlayerLauncher.dismissPlayers {
+            guard !current.launchedFromDetail else { return }
+            let item = VideoItem(aid: current.aid, bvid: current.bvid, cid: current.cid,
+                                 title: current.title, cover: current.cover, ownerMid: current.ownerMid,
+                                 ownerName: current.ownerName, epID: current.epID)
+            NotificationCenter.default.post(name: .showPlayerDetail, object: item)
+        }
+    }
+
+    /// Keep quick actions available when moving down into the panel.
     private func updateInfoPanel() {
         let actions = request.aid > 0 ? VideoActions(aid: request.aid, bvid: request.bvid, ownerMid: request.ownerMid) : nil
-        actionsModel = actions
         let panel = UIHostingController(rootView: PlayerInfoPanel(title: request.displayTitle,
                                                                   subtitle: request.entries.count > 1 || request.isPGC ? request.title : request.ownerName,
-                                                                  cover: request.cover, actions: actions)
+                                                                  cover: request.cover, actions: actions,
+                                                                  openDetail: { [weak self] in self?.openDetail() })
             .environment(AccountStore.shared)
             .tint(Theme.accent))
         panel.title = "详情"
         panel.preferredContentSize = CGSize(width: 0, height: 300)
+        detailSelect.panel = panel
         customInfoViewControllers = [panel]
     }
 
@@ -1522,5 +1546,41 @@ extension PlayerViewController: AVPlayerViewControllerDelegate {
                               restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void)
     {
         PictureInPicture.restore(self, completion: completionHandler)
+    }
+}
+
+/// AVKit previews the custom tab on focus. Only Select on its header should leave playback.
+private final class DetailSelectRecognizer: UITapGestureRecognizer, UIGestureRecognizerDelegate {
+    weak var panel: UIViewController?
+
+    init() {
+        super.init(target: nil, action: nil)
+        allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
+        allowedTouchTypes = []
+        cancelsTouchesInView = false
+        delegate = self
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+        guard press.type == .select, let window = view?.window, let title = panel?.title,
+              let focus = UIFocusSystem.focusSystem(for: window)?.focusedItem as? UIView else { return false }
+        if focus.accessibilityLabel == title || (focus as? UIButton)?.currentTitle == title { return true }
+        // Some tvOS versions expose no label for the focused tab. Its preview sits below the header.
+        guard let panelView = panel?.viewIfLoaded, panelView.window === window,
+              !focus.isDescendant(of: panelView) else { return false }
+        var ancestor: UIView? = panelView
+        while let view = ancestor {
+            if view.isHidden || view.alpha < 0.01 { return false }
+            ancestor = view.superview
+        }
+        let frame = panelView.convert(panelView.bounds, to: window)
+        let header = focus.convert(focus.bounds, to: window)
+        return window.bounds.contains(CGPoint(x: frame.midX, y: frame.midY))
+            && header.midY < frame.minY && header.maxY >= frame.minY - header.height * 2
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
     }
 }

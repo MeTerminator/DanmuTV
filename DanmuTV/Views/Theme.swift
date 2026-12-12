@@ -423,7 +423,7 @@ struct VideoCard: View {
 
     private var videoCard: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-            NavigationLink(value: item) {
+            Button { PlayerLauncher.playVideo(item) } label: {
                 CoverImage(url: item.cover)
                     .overlay(alignment: .bottomTrailing) {
                         if item.duration > 0 { OverlayTag(text: BiliText.formatDuration(item.duration)).padding(12) }
@@ -668,7 +668,7 @@ struct Stage<Value: Hashable>: View {
             if entries.count > 1 {
                 HStack(spacing: 14) {
                     ForEach(Array(entries.enumerated()), id: \.element.id) { i, e in
-                        NavigationLink(value: e.value) {
+                        Button { play(e) } label: {
                             CoverImage(url: e.cover, width: 320, height: 180)
                                 .frame(width: 176)
                                 .overlay {

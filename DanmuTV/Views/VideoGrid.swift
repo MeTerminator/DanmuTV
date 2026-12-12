@@ -228,7 +228,7 @@ struct VideoStage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Stage(entries: items.map { Self.entry($0, label: label) }) { entry in
-                PlayerLauncher.playVideo(bvid: entry.value.bvid, aid: entry.value.aid)
+                PlayerLauncher.playVideo(entry.value)
             }
             SectionHeader(title: gridTitle).padding(.top, Theme.Spacing.section)
         }

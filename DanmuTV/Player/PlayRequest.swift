@@ -30,6 +30,8 @@ struct PlayRequest {
     var seasonType = 1
     /// From the main 播放 button: jump to the part the account last watched, if any (UGC).
     var resumeLastPage = false
+    /// Returning to 详情 only needs to dismiss this player if its page is already underneath.
+    var launchedFromDetail = false
     /// PGC history: (episode, seconds) to resume.
     var pgcResume: (epID: Int, time: Double)?
     /// 投屏: where the phone was; overrides history for the first page played.
@@ -90,7 +92,9 @@ protocol PlayerTeardown: AnyObject {
 enum PlayerLauncher {
     /// Presents the native player modally from UIKit so the remote's Menu button
     /// dismisses it exactly like the system TV app.
-    static func play(_ request: PlayRequest) {
+    static func play(_ request: PlayRequest, fromDetail: Bool = false) {
+        var request = request
+        request.launchedFromDetail = fromDetail
         present(PlayerViewController(request: request))
     }
 
@@ -98,9 +102,11 @@ enum PlayerLauncher {
     private static var starting = false
 
     /// Plays a video straight from a card or the stage (resuming the last page), fetching its detail first.
-    static func playVideo(bvid: String, aid: Int = 0) {
+    static func playVideo(_ item: VideoItem) {
+        if item.epID > 0 { return playSeason(epID: item.epID) }
         start {
-            let detail = bvid.isEmpty ? try await API.videoDetail(aid: aid) : try await API.videoDetail(bvid: bvid)
+            var detail = item.bvid.isEmpty ? try await API.videoDetail(aid: item.aid) : try await API.videoDetail(bvid: item.bvid)
+            detail.mergeCardIfPartial(item)
             if detail.redirectEpID > 0 {
                 // A 番剧 episode posing as a video: same start, season flow (not a second guarded start).
                 try await startSeason(seasonID: nil, epID: detail.redirectEpID)
@@ -242,6 +248,17 @@ enum PlayerLauncher {
     }
 }
 
+extension VideoDetail {
+    /// The pagelist fallback only supplies pages and duration.
+    mutating func mergeCardIfPartial(_ card: VideoItem) {
+        guard isPartial, !card.title.isEmpty else { return }
+        var merged = card
+        merged.cid = item.cid
+        merged.duration = item.duration
+        item = merged
+    }
+}
+
 extension Season {
     /// The episode a page or the stage is about: the one it was opened for, else the last watched, else the first.
     func targetIndex(opened epID: Int?) -> Int {
@@ -257,6 +274,7 @@ struct PlayerInfoPanel: View {
     let subtitle: String
     var cover = ""
     let actions: VideoActions?
+    let openDetail: () -> Void
 
     var body: some View {
         HStack(alignment: .center, spacing: Theme.Spacing.l) {
@@ -268,6 +286,7 @@ struct PlayerInfoPanel: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text(title).font(Theme.Font.headline).lineLimit(2)
                 Text(subtitle).font(Theme.Font.meta).foregroundStyle(.secondary).lineLimit(1)
+                Button("查看完整详情", action: openDetail).buttonBorderShape(.capsule)
             }
             .frame(maxWidth: 700, alignment: .leading)
             Spacer()
@@ -281,6 +300,7 @@ struct PlayerInfoPanel: View {
 }
 
 extension Notification.Name {
+    static let showPlayerDetail = Notification.Name("DanmuTV.showPlayerDetail")
     /// Posted when the player closes, so pages can refresh resume state.
     static let playerDismissed = Notification.Name("DanmuTV.playerDismissed")
 }

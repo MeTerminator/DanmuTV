@@ -196,13 +196,7 @@ private struct UGCDetailView: View {
         error = nil
         do {
             var d = item.bvid.isEmpty ? try await API.videoDetail(aid: item.aid) : try await API.videoDetail(bvid: item.bvid)
-            if d.isPartial, !item.title.isEmpty {
-                // The fallback only knows pages; keep what the card already showed.
-                var merged = item
-                merged.cid = d.item.cid
-                merged.duration = d.item.duration
-                d.item = merged
-            }
+            d.mergeCardIfPartial(item)
             detail = d
             actions = VideoActions(aid: d.item.aid, bvid: d.item.bvid, ownerMid: d.item.ownerMid, copyright: d.copyright)
             playFocused = true
@@ -219,6 +213,6 @@ private struct UGCDetailView: View {
         guard let detail else { return }
         // Charge-only videos are still attempted (the user may have paid); the player
         // explains instead of showing a raw error if the stream is refused.
-        PlayerLauncher.play(PlayRequest(detail: detail, pageIndex: pageIndex, resumeLastPage: resumeLastPage))
+        PlayerLauncher.play(PlayRequest(detail: detail, pageIndex: pageIndex, resumeLastPage: resumeLastPage), fromDetail: true)
     }
 }

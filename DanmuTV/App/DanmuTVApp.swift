@@ -114,6 +114,10 @@ struct RootView: View {
             await accounts.refreshTokenIfNeeded()
         }
         .task(id: accounts.currentNeedsReLogin ? nil : accounts.currentID) { await TopShelf.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .showPlayerDetail)) { notification in
+            guard let item = notification.object as? VideoItem else { return }
+            paths[tab, default: NavigationPath()].append(item)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .playerDismissed)) { _ in
             Task { await TopShelf.refresh() }
         }

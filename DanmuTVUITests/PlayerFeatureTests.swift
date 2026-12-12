@@ -28,6 +28,29 @@ final class PlayerFeatureTests: RemoteTestCase {
         waitForPlaying()
     }
 
+    func testVideoCardPlaysThenSelectOpensDetail() {
+        launch("danmutv://tab/recommend", settle: 8)
+        press(.down, 2)
+        let card = focusedLabel
+        XCTAssertTrue(card.contains("、"))
+        press(.select)
+        guard marker.waitForExistence(timeout: 15) else { return XCTFail("Card should open the player") }
+        waitForPlaying()
+        sleep(8)
+        press(.down, wait: 1.5)
+        // 章节 is optional. Moving across tabs should only preview the panel.
+        let preview = app.buttons["查看完整详情"]
+        press(.right)
+        if !preview.isHittable { press(.right) }
+        XCTAssertTrue(preview.isHittable)
+        XCTAssertTrue(marker.exists)
+        press(.select, wait: 2)
+        XCTAssertTrue(marker.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(focusedLabel, "播放")
+        press(.menu, wait: 2)
+        XCTAssertEqual(focusedLabel, card)
+    }
+
     /// 高能进度条: the curve fills in from the danmaku and shows with the transport bar.
     func testHeatBarShowsWithTransportBar() {
         app.launchArguments = ["-muted", "YES", "-heatBar", "YES", "-deeplink", "danmutv://play/BV1Lrpu61EPg?p=1"]
