@@ -15,17 +15,14 @@ struct SearchView: View {
         (try? JSONDecoder().decode([String].self, from: storedSearches)) ?? []
     }
 
-    private let kinds: [API.SearchKind] = API.SearchKind.allCases
+    private enum FilterFocus: Hashable { case kind(API.SearchKind), sort }
+    @FocusState private var filterFocus: FilterFocus?
 
     var body: some View {
         VStack(spacing: 0) {
             if submitted.isEmpty {
                 trending
             } else {
-                ChipRow(items: kinds, selection: $kind) { Text($0.title) }
-                if kind == .video {
-                    ChipRow(items: API.VideoSearchOrder.allCases, selection: $order) { Text($0.title) }
-                }
                 results.id("\(submitted)|\(kind.rawValue)|\(kind == .video ? order.rawValue : "")")
             }
         }
@@ -112,31 +109,64 @@ struct SearchView: View {
         }
     }
 
+    // Keep filters inside the same vertical scroll view as the cards. tvOS can then
+    // collapse the search keyboard and scroll the whole page as focus moves down.
+    private var filters: some View {
+        HStack(spacing: Theme.Spacing.s) {
+            ForEach(API.SearchKind.allCases) { type in
+                FilterChip(isSelected: type == kind) { kind = type } label: {
+                    Text(type.title)
+                }
+                .focused($filterFocus, equals: .kind(type))
+            }
+            Spacer()
+            if kind == .video {
+                Menu {
+                    Picker("视频排序", selection: $order) {
+                        ForEach(API.VideoSearchOrder.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                } label: {
+                    Label(order.title, systemImage: "arrow.up.arrow.down")
+                        .font(.system(size: 26, weight: .medium))
+                }
+                .buttonBorderShape(.capsule)
+                .focused($filterFocus, equals: .sort)
+            }
+        }
+        .padding(.horizontal, Theme.pagePadding)
+        .padding(.top, Theme.Spacing.m)
+        .padding(.bottom, Theme.Spacing.l)
+        .focusSection()
+        .defaultFocus($filterFocus, .kind(kind))
+    }
+
     @ViewBuilder
     private var results: some View {
         let q = submitted
         switch kind {
         case .video:
             let sort = order
-            VideoGrid(emptyMessage: "没有找到相关视频") { page in
+            VideoGrid(emptyMessage: "没有找到相关视频", fetch: { page in
                 try await API.searchVideos(q, page: page, order: sort)
-            }
+            }, header: { filters })
         case .bangumi, .movie:
             let k = kind
-            PagedGrid(columns: 6, aspect: 3 / 4, emptyMessage: "没有找到相关\(k.title)") { page in
+            PagedGrid(columns: 6, aspect: 3 / 4, emptyMessage: "没有找到相关\(k.title)", fetch: { page in
                 let r = try await API.search(q, kind: k, page: page)
                 return (r.results.map(API.seasonItem(fromSearch:)), r.hasMore)
-            } card: { PosterCard(item: $0) }
+            }, header: { filters }) { PosterCard(item: $0) }
         case .user:
-            PagedGrid(columns: 5, aspect: 1, emptyMessage: "没有找到相关 UP 主") { page in
+            PagedGrid(columns: 5, aspect: 1, emptyMessage: "没有找到相关 UP 主", fetch: { page in
                 let r = try await API.search(q, kind: .user, page: page)
                 return (r.results.map(API.userItem(fromSearch:)), r.hasMore)
-            } card: { UserCard(user: $0) }
+            }, header: { filters }) { UserCard(user: $0) }
         case .live:
-            PagedGrid(emptyMessage: "没有找到相关直播") { page in
+            PagedGrid(emptyMessage: "没有找到相关直播", fetch: { page in
                 let r = try await API.search(q, kind: .live, page: page)
                 return (r.results.map(API.liveRoom(fromSearch:)), r.hasMore)
-            } card: { LiveRoomCard(room: $0) }
+            }, header: { filters }) { LiveRoomCard(room: $0) }
         }
     }
 }
