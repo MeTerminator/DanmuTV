@@ -230,7 +230,7 @@ struct VideoStage: View {
             Stage(entries: items.map { Self.entry($0, label: label) }) { entry in
                 PlayerLauncher.playVideo(entry.value)
             }
-            SectionHeader(title: gridTitle).padding(.top, Theme.Spacing.section)
+            SectionHeader(title: gridTitle).padding(.top, Theme.Spacing.m)
         }
     }
 

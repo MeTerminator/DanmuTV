@@ -82,18 +82,12 @@ struct MeView: View {
                         Button {
                             accounts.switchTo(account.mid)
                         } label: {
-                            VStack(spacing: 10) {
-                                Avatar(url: account.face, size: 92)
-                                    .overlay(Circle().stroke(account.mid == accounts.currentID ? Theme.accent : Theme.hairline, lineWidth: 4))
-                                Text(account.name.isEmpty ? "UID \(String(account.mid))" : account.name)
-                                    .font(Theme.Font.caption).foregroundStyle(Theme.textSecondary).lineLimit(1)
-                                if accounts.expiredIDs.contains(account.mid) {
-                                    Text("需重新登录").font(Theme.Font.caption).foregroundStyle(.orange)
-                                }
-                            }
-                            .frame(width: 170)
+                            ProfileTile(title: account.name.isEmpty ? "UID \(account.mid)" : account.name,
+                                        icon: .avatar(account.face, current: account.mid == accounts.currentID),
+                                        expired: accounts.expiredIDs.contains(account.mid))
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(ActionButtonStyle())
+                        .accessibilityAddTraits(account.mid == accounts.currentID ? .isSelected : [])
                         .contextMenu {
                             Button("移除账户", role: .destructive) { pendingRemoval = account }
                         }
@@ -102,19 +96,19 @@ struct MeView: View {
                         Button {
                             accounts.isLoginPresented = true
                         } label: {
-                            IconTile(title: "添加账户", systemImage: "plus")
+                            ProfileTile(title: "添加账户", icon: .symbol("plus"))
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(ActionButtonStyle())
                     }
                     NavigationLink(value: HeaderRoute.local) {
-                        IconTile(title: "本地播放", systemImage: "externaldrive.connected.to.line.below")
+                        ProfileTile(title: "本地播放", icon: .symbol("externaldrive.connected.to.line.below"))
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(ActionButtonStyle())
                     .focused($headerFocus, equals: .local)
                     NavigationLink(value: HeaderRoute.settings) {
-                        IconTile(title: "设置", systemImage: "gearshape")
+                        ProfileTile(title: "设置", icon: .symbol("gearshape"))
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(ActionButtonStyle())
                     .focused($headerFocus, equals: .settings)
                 }
                 if accounts.accounts.count > 1 {

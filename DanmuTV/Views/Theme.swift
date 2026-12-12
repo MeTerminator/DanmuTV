@@ -620,100 +620,101 @@ struct Stage<Value: Hashable>: View {
     }
 
     private func stage(_ entry: StageEntry<Value>) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            StageArtwork(url: entry.cover)
-                .id(entry.id)
-                .transition(.opacity)
-                .frame(maxHeight: .infinity, alignment: .top)
-
-            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text(entry.label)
-                        .font(Theme.Font.headline)
-                        .foregroundStyle(Theme.accent)
-                    Text(entry.title)
-                        .font(Theme.Font.display)
-                        .tracking(-0.5)
-                        .lineLimit(2, reservesSpace: true)
-                        .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
-                    HStack(spacing: 14) {
-                        if !entry.avatar.isEmpty { Avatar(url: entry.avatar, size: 44) }
-                        Text(entry.subtitle).lineLimit(1)
-                    }
-                    .font(Theme.Font.body)
-                    .foregroundStyle(Theme.textSecondary)
-                }
-                .id(entry.id)
-                .transition(.opacity)
-
-                HStack(spacing: Theme.Spacing.s) {
-                    PrimaryButton(title: playTitle, systemImage: "play.fill") { play(entry) }
-                        .focused($focus, equals: .play)
-                    NavigationLink(value: entry.value) {
-                        Label("详情", systemImage: "info.circle")
+        // Keep the controls anchored to the stage, independent of the loaded artwork's height.
+        Color.clear
+            .frame(height: Theme.stageHeight)
+            .background(alignment: .top) {
+                StageArtwork(url: entry.cover)
+                    .id(entry.id)
+                    .transition(.opacity)
+            }
+            .overlay(alignment: .bottomLeading) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.m) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text(entry.label)
                             .font(Theme.Font.headline)
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 8)
-                    }
-                    .focused($focus, equals: .detail)
-                }
-                .padding(.top, Theme.Spacing.xs)
-            }
-            .frame(maxWidth: 1060, alignment: .leading)
-            .padding(.leading, Theme.pagePadding)
-            .padding(.bottom, Theme.Spacing.l)
-        }
-        // An overlay sized to the thumbnails: a full-width section would cover 播放/详情 and swallow focus.
-        .overlay(alignment: .bottomTrailing) {
-            if entries.count > 1 {
-                HStack(spacing: 14) {
-                    ForEach(Array(entries.enumerated()), id: \.element.id) { i, e in
-                        Button { play(e) } label: {
-                            CoverImage(url: e.cover, width: 320, height: 180)
-                                .frame(width: 176)
-                                .overlay {
-                                    if i == current {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.accent, lineWidth: 4)
-                                    }
-                                }
-                                .opacity(i == current ? 1 : 0.7)
+                            .foregroundStyle(Theme.accent)
+                        Text(entry.title)
+                            .font(Theme.Font.display)
+                            .tracking(-0.5)
+                            .lineLimit(2, reservesSpace: true)
+                            .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
+                        HStack(spacing: 14) {
+                            if !entry.avatar.isEmpty { Avatar(url: entry.avatar, size: 44) }
+                            Text(entry.subtitle).lineLimit(1)
                         }
-                        .buttonStyle(.card)
-                        .accessibilityLabel(e.title)
-                        .focused($focus, equals: .strip(i))
+                        .font(Theme.Font.body)
+                        .foregroundStyle(Theme.textSecondary)
+                    }
+                    .id(entry.id)
+                    .transition(.opacity)
+
+                    HStack(spacing: Theme.Spacing.s) {
+                        PrimaryButton(title: playTitle, systemImage: "play.fill") { play(entry) }
+                            .focused($focus, equals: .play)
+                        NavigationLink(value: entry.value) {
+                            Label("详情", systemImage: "info.circle")
+                                .font(Theme.Font.headline)
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 8)
+                        }
+                        .focused($focus, equals: .detail)
+                    }
+                    .padding(.top, Theme.Spacing.xs)
+                }
+                .frame(maxWidth: 1060, alignment: .leading)
+                .padding(.leading, Theme.pagePadding)
+                .padding(.bottom, Theme.Spacing.l)
+            }
+            // An overlay sized to the thumbnails: a full-width section would cover 播放/详情 and swallow focus.
+            .overlay(alignment: .bottomTrailing) {
+                if entries.count > 1 {
+                    HStack(spacing: 14) {
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { i, e in
+                            Button { play(e) } label: {
+                                CoverImage(url: e.cover, width: 320, height: 180)
+                                    .frame(width: 176)
+                                    .overlay {
+                                        if i == current {
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.accent, lineWidth: 4)
+                                        }
+                                    }
+                                    .opacity(i == current ? 1 : 0.7)
+                            }
+                            .buttonStyle(.card)
+                            .accessibilityLabel(e.title)
+                            .focused($focus, equals: .strip(i))
+                        }
+                    }
+                    .padding(.trailing, Theme.pagePadding)
+                    .padding(.bottom, Theme.Spacing.l + 4)
+                    .focusSection()
+                }
+            }
+            .animation(Theme.crossfade, value: current)
+            .defaultFocus($focus, .play)
+            .focusSection()
+            .onChange(of: focus) { before, now in
+                // Arriving from outside (tab bar, shelves): the focus engine picks by geometry, often the strip
+                // or 详情. Entering the stage always starts on 播放 (defaultFocus alone isn't honoured here).
+                if before == nil, now != nil {
+                    // Fully scrolled back, or Up from 播放 has nothing to move to and never reaches the tab bar.
+                    scrollToTop?()
+                    if now != .play {
+                        focus = .play
+                        return
                     }
                 }
-                .padding(.trailing, Theme.pagePadding)
-                .padding(.bottom, Theme.Spacing.l + 4)
-                .focusSection()
+                if case let .strip(i) = now, entries.indices.contains(i) { current = i }
+                if now != nil, let cover = shown?.cover { Ambience.shared.set(cover) }
             }
-        }
-        .frame(height: Theme.stageHeight)
-        .frame(maxWidth: .infinity)
-        .animation(Theme.crossfade, value: current)
-        .defaultFocus($focus, .play)
-        .focusSection()
-        .onChange(of: focus) { before, now in
-            // Arriving from outside (tab bar, shelves): the focus engine picks by geometry, often the strip
-            // or 详情. Entering the stage always starts on 播放 (defaultFocus alone isn't honoured here).
-            if before == nil, now != nil {
-                // Fully scrolled back, or Up from 播放 has nothing to move to and never reaches the tab bar.
-                scrollToTop?()
-                if now != .play {
-                    focus = .play
-                    return
-                }
+            .onChange(of: current) { if let cover = shown?.cover { Ambience.shared.set(cover) } }
+            // New entries (番剧 type switch, refresh): start over from the first.
+            .onChange(of: entries.first?.id) {
+                current = 0
+                if let cover = shown?.cover { Ambience.shared.set(cover) }
             }
-            if case let .strip(i) = now, entries.indices.contains(i) { current = i }
-            if now != nil, let cover = shown?.cover { Ambience.shared.set(cover) }
-        }
-        .onChange(of: current) { if let cover = shown?.cover { Ambience.shared.set(cover) } }
-        // New entries (番剧 type switch, refresh): start over from the first.
-        .onChange(of: entries.first?.id) {
-            current = 0
-            if let cover = shown?.cover { Ambience.shared.set(cover) }
-        }
-        .onAppear { Ambience.shared.set(entry.cover) }
+            .onAppear { Ambience.shared.set(entry.cover) }
     }
 }
 
@@ -925,21 +926,59 @@ struct ActionButtonStyle: ButtonStyle {
     }
 }
 
-/// Circular icon with a caption: the quick-access tiles on 我的 (添加账户 / 本地播放 / 设置).
-struct IconTile: View {
+/// Account switcher and shortcuts in the 我的 header share one focus treatment.
+struct ProfileTile: View {
+    enum Icon {
+        case symbol(String)
+        case avatar(String, current: Bool)
+    }
+
     let title: String
-    let systemImage: String
+    let icon: Icon
+    var expired = false
+    @Environment(\.isFocused) private var focused
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(systemName: systemImage)
-                .font(.system(size: 34, weight: .medium))
+            artwork
                 .frame(width: 92, height: 92)
-                .background(Theme.surfaceRaised, in: Circle())
-                .overlay(Circle().stroke(Theme.hairline, lineWidth: 1))
-            Text(title).font(Theme.Font.caption).foregroundStyle(Theme.textSecondary).lineLimit(1)
+                .scaleEffect(focused ? 1.09 : 1)
+            Text(title).font(Theme.Font.caption)
+                .foregroundStyle(focused ? Color.white : Theme.textSecondary).lineLimit(1)
+            if expired {
+                Text("需重新登录").font(Theme.Font.caption).foregroundStyle(.orange)
+            }
         }
         .frame(width: 170)
+        .contentShape(Rectangle())
+        .animation(Theme.motion, value: focused)
+    }
+
+    @ViewBuilder private var artwork: some View {
+        switch icon {
+        case let .symbol(name):
+            Image(systemName: name)
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 36, weight: .medium))
+                .foregroundStyle(focused ? Color.black : .white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(focused ? Color.white : Theme.surfaceRaised, in: Circle())
+                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 1))
+        case let .avatar(url, current):
+            Avatar(url: url, size: 92)
+                .overlay(Circle().strokeBorder(focused ? Color.white : Theme.hairline, lineWidth: focused ? 4 : 1))
+                .overlay(alignment: .bottomTrailing) {
+                    if current {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 28)
+                            .background(Theme.accent, in: Circle())
+                            .overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                            .accessibilityHidden(true)
+                    }
+                }
+        }
     }
 }
 

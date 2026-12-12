@@ -16,10 +16,15 @@ final class FocusFlowTests: RemoteTestCase {
     func testHomeStagePaths() {
         launch("danmutv://tab/recommend", settle: 8)
         XCTAssertEqual(focusedLabel, "推荐")
+        let heading = app.staticTexts["更多推荐"]
+        XCTAssertTrue(heading.exists)
+        XCTAssertGreaterThanOrEqual(heading.frame.minY - app.buttons["播放"].frame.maxY, 24)
         press(.down)
         XCTAssertEqual(focusedLabel, "播放", "Down from the tab bar should land on the stage's 播放")
+        XCTAssertGreaterThanOrEqual(heading.frame.minY - focused.frame.maxY, 24)
         press(.right)
         XCTAssertEqual(focusedLabel, "详情")
+        XCTAssertGreaterThanOrEqual(heading.frame.minY - focused.frame.maxY, 24)
         press(.right)
         let thumbnail = focusedLabel
         XCTAssertFalse(["播放", "详情", ""].contains(thumbnail), "Right from 详情 should reach the thumbnail strip")
