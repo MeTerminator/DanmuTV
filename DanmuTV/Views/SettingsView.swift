@@ -10,9 +10,8 @@ struct SettingsView: View {
 
     private static let speeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     private static let refreshIntervals = [5, 15, 30, 60]
-    private static let qualityCaps: [(id: Int, name: String)] = [
-        (0, "不限制"), (127, "8K"), (120, "4K"), (116, "1080P60"), (112, "1080P+"), (80, "1080P"), (64, "720P"),
-    ]
+    private static let qualityCaps: [(id: Int, name: String)] =
+        [(0, "不限制")] + [127, 120, 116, 112, 80, 64].map { ($0, QualityLabel($0).title) }
 
     var body: some View {
         @Bindable var settings = settings
@@ -42,7 +41,7 @@ struct SettingsView: View {
             Section {
                 Toggle("允许手机投屏", isOn: $settings.castEnabled)
                     .onChange(of: settings.castEnabled) { CastReceiver.shared.settingChanged() }
-                TextField("投屏设备名（默认我的小电视）", text: $castName)
+                TextField("投屏设备名（默认云视听小电视）", text: $castName)
                     .onSubmit {
                         castName = CastDiscovery.normalizedName(castName)
                         guard settings.castName != castName else { return }

@@ -946,11 +946,23 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         }
         if let session = loader?.session {
             let audio = session.selection.audio
-            var format = "\(session.audioFormat.title) · \(audio.bandwidth / 1000) kbps"
+            var format = "\(session.audioTitle) · \(audio.bandwidth / 1000) kbps"
             if let rate = session.audioInfo?.sampleRate, let depth = session.audioInfo?.bitDepth {
                 format += " · \(depth)-bit / \(String(format: "%g", Double(rate) / 1000)) kHz"
             }
+            if let joc = session.audioInfo?.jocComplexity {
+                format += " · \(joc)/JOC"
+            } else if let channels = session.audioInfo?.channels {
+                format += " · \(channels) 声道"
+            }
             lines.append("音源  " + format)
+            if session.audioFormat == .dolby {
+                let source = session.selection.audioIsAtmos ? "全景声" : "杜比音效"
+                let result = session.audioInfo == nil ? "初始化数据读取或解析失败" : "初始化数据无 JOC 标记"
+                lines.append("杜比  接口标注\(source) · \(result)")
+            } else if session.audioFormat == .aac, playInfo?.dolbyIsAtmos == true, playInfo?.dolbyAudios.isEmpty == true {
+                lines.append("杜比  接口标注全景声，未返回可用杜比音轨")
+            }
         }
         if let event = item.accessLog()?.events.last {
             lines.append(String(format: "码率  当前档 %.1f Mbps · 实测网速 %.1f Mbps · 平均 %.1f Mbps",
@@ -986,9 +998,9 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private func updateCastQuality(_ info: PlayInfo, ids: [Int]) {
         let current = loader?.selection.videos.first?.id ?? 0
         let options: [[String: Any]] = ids.map { id in
-            let title = info.qualityName(id)
-            return ["quality": id, "displayDesc": title, "description": title,
-                    "needLogin": false, "needVip": false, "superscript": ""]
+            let label = info.qualityLabel(id)
+            return ["quality": id, "displayDesc": label.display, "description": label.title,
+                    "needLogin": false, "needVip": false, "superscript": label.badge]
         }
         castQualityIDs = ids
         let payload: [String: Any] = ["curQn": current, "userDesireQn": current, "supportQnList": options]
@@ -1012,7 +1024,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                          "\(overlay.danmakuEnabled)\(overlay.danmakuArea)\(overlay.hasMask)\(overlay.maskEnabled)", subtitles.map(\.id).joined(),
                          selectedSubtitle?.id ?? "-", "\(loopEnabled)\(mirrored)\(showsDebug)",
                          audioFormats.map(\.rawValue).joined(separator: ","), manualAudio?.rawValue ?? "-",
-                         loader?.session.audioFormat.rawValue ?? "-"].joined(separator: "|")
+                         loader?.session.audioTitle ?? "-"].joined(separator: "|")
         guard signature != menuSignature else { return }
         menuSignature = signature
         updateCastQuality(info, ids: qualityIDs)
@@ -1026,16 +1038,17 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private func audioMenu(_ formats: [StreamAudioFormat]) -> UIMenu {
         let selected = manualAudio == loader?.selection.audioFormat ? manualAudio : nil
-        let automatic = selected == nil ? loader.map { "自动（\($0.session.audioFormat.title)）" } ?? "自动" : "自动"
+        let automatic = selected == nil ? loader.map { "自动（\($0.session.audioTitle)）" } ?? "自动" : "自动"
         var choices = [UIAction(title: automatic, state: selected == nil ? .on : .off) { [weak self] _ in
             self?.selectAudio(nil)
         }]
         choices += formats.map { format in
-            UIAction(title: format.title, state: selected == format ? .on : .off) { [weak self] _ in
+            let title = format == loader?.selection.audioFormat ? loader?.session.audioTitle : nil
+            return UIAction(title: title ?? format.title, state: selected == format ? .on : .off) { [weak self] _ in
                 self?.selectAudio(format)
             }
         }
-        return UIMenu(title: "音轨", subtitle: loader?.session.audioFormat.title, image: UIImage(systemName: "waveform"),
+        return UIMenu(title: "音轨", subtitle: loader?.session.audioTitle, image: UIImage(systemName: "waveform"),
                       options: .singleSelection, children: choices)
     }
 

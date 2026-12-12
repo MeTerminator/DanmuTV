@@ -162,8 +162,8 @@ final class HDRSelectionTests: XCTestCase {
         XCTAssertTrue(inf[0].contains("VIDEO-RANGE=HLG"))
         XCTAssertTrue(inf[1].contains("VIDEO-RANGE=SDR"))
         XCTAssertFalse(inf[1].contains("SUPPLEMENTAL"))
-        XCTAssertTrue(master.contains(#"CHANNELS="16/JOC""#))
-        XCTAssertTrue(master.contains(#"NAME="杜比全景声""#))
+        XCTAssertFalse(master.contains("CHANNELS="))
+        XCTAssertTrue(master.contains(#"NAME="杜比音效""#))
         let flac = HLSPlaylist.master(StreamSelection(videos: [v(80, "avc1.640032", codecID: 7)], audio: a(30251, "flac")),
                                       videoURI: { "v\($0)m\($1)" }, audioURI: { "am\($0)" })
         XCTAssertTrue(flac.contains(#"CODECS="avc1.640032,fLaC""#))
@@ -333,6 +333,61 @@ final class MP4InitTests: XCTestCase {
         let entry = box(type, Data(count: 28) + child)
         let stsd = box("stsd", Data([0, 0, 0, 0, 0, 0, 0, 1]) + entry)
         return ["stbl", "minf", "mdia", "trak", "moov"].reduce(stsd) { box($1, $0) }
+    }
+
+    // 48 kHz, 640 kb/s AC-3 core followed by a dependent E-AC-3 frame.
+    private func dependentFragment(joc: Bool) -> Data {
+        let core = Data([0x0B, 0x77, 0, 0, 0x24, 0x30]) + Data(count: 2554)
+        let dependent = Data([0x0B, 0x77, 0x47, 0xFF, 0x3A, 0x85, 0xFF, 0xF1,
+                              0xA0, 0x02, 0x08, joc ? 0x08 : 0, 0x80]) + Data(count: 4083)
+        return box("moof", Data()) + box("mdat", core + dependent)
+    }
+
+    func testDependentJOCOverridesCoreOnlyDec3() async {
+        let ec3 = audioSegment("ec-3", child: box("dec3", Data([20, 0, 12, 15, 0])))
+        let index = Fixture.data("avc480.sidx")
+        let fragment = dependentFragment(joc: true)
+        let selected = StreamSelection(videos: [v(80, "avc1.640032", codecID: 7)], audio: a(30250, "ec-3"), audioIsAtmos: true)
+        let session = HLSSession(selection: selected, preferOfficialCDN: false) { _, range in
+            if range == selected.audio.initRange { return ec3 }
+            if range == selected.audio.indexRange { return index }
+            XCTAssertLessThanOrEqual(range.count, 16384)
+            return fragment
+        }
+        await session.prepare()
+        XCTAssertEqual(session.audioFormat, .atmos)
+        XCTAssertEqual(session.audioInfo?.jocComplexity, 16)
+        XCTAssertNil(session.audioInfo?.channels)
+        XCTAssertTrue(session.masterPlaylist(scheme: "bilihls").contains(#"CHANNELS="16/JOC""#))
+    }
+
+    func testDependentJOCRequiresCompleteMetadataAndFlag() {
+        XCTAssertNil(EC3Probe.jocComplexity(in: dependentFragment(joc: false)))
+        let fragment = dependentFragment(joc: true)
+        for length in [0, 7, 15, 16, 2575, 2588] {
+            XCTAssertNil(EC3Probe.jocComplexity(in: fragment.prefix(length)))
+        }
+        XCTAssertEqual(EC3Probe.jocComplexity(in: fragment.prefix(2589)), 16)
+    }
+
+    func testUnavailableInitKeepsAtmosHintSeparateFromHLS() async {
+        let selected = StreamSelection(videos: [v(80, "avc1.640032", codecID: 7)], audio: a(30250, "ec-3"), audioIsAtmos: true)
+        let session = HLSSession(selection: selected, preferOfficialCDN: false) { _, _ in Data() }
+        await session.prepare()
+        XCTAssertEqual(session.audioTitle, "杜比全景声（未验证）")
+        XCTAssertFalse(session.masterPlaylist(scheme: "bilihls").contains("/JOC"))
+    }
+
+    func testPlainEC3OverridesAtmosHint() async {
+        let ec3 = audioSegment("ec-3", child: box("dec3", Data([0, 0, 0, 15, 0])))
+        let selected = StreamSelection(videos: [v(80, "avc1.640032", codecID: 7)], audio: a(30250, "ec-3"), audioIsAtmos: true)
+        let session = HLSSession(selection: selected, preferOfficialCDN: false) { _, _ in ec3 }
+        await session.prepare()
+        XCTAssertEqual(session.audioFormat, .dolby)
+        XCTAssertEqual(session.audioTitle, "杜比音效")
+        let master = session.masterPlaylist(scheme: "bilihls")
+        XCTAssertTrue(master.contains(#"CHANNELS="6""#))
+        XCTAssertFalse(master.contains("/JOC"))
     }
 
     func testJOCComplexityFromAudioInitIsUsedInHLS() async throws {

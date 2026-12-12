@@ -70,9 +70,6 @@ final class CastReceiver {
     func start() {
         guard listener == nil, AppSettings.shared.castEnabled else { return }
         listen(attempt: 0)
-        guard ssdp == nil else { return }
-        startDiscovery()
-        Log.cast.info("cast: ready as \(self.deviceName, privacy: .public)")
     }
 
     /// A quick background → foreground can leave the previous listener holding the port.
@@ -96,7 +93,15 @@ final class CastReceiver {
         }
         listener.stateUpdateHandler = { [weak self, weak listener] state in
             MainActor.assumeIsolated {
-                guard let self, let listener, listener === self.listener, case let .failed(error) = state else { return }
+                guard let self, let listener, listener === self.listener else { return }
+                // Phones can fetch the description immediately after the first SSDP announcement.
+                if case .ready = state, self.ssdp == nil {
+                    self.startDiscovery()
+                    Log.cast.info("cast: ready as \(self.deviceName, privacy: .public)")
+                }
+                guard case let .failed(error) = state else { return }
+                self.ssdp?.stop()
+                self.ssdp = nil
                 Log.cast.error("cast: listener failed (attempt \(attempt)): \(error.localizedDescription, privacy: .public)")
                 listener.cancel()
                 self.listener = nil
@@ -111,7 +116,7 @@ final class CastReceiver {
         guard AppSettings.shared.castEnabled else { return }
         retryTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(min(30, 1 << min(5, attempt))))
-            guard let self, !Task.isCancelled, self.ssdp != nil, self.listener == nil else { return }
+            guard let self, !Task.isCancelled, AppSettings.shared.castEnabled, self.listener == nil else { return }
             self.listen(attempt: attempt + 1)
         }
     }
@@ -666,17 +671,24 @@ private final class SSDPResponder: @unchecked Sendable {
         }
 
         var lastNotify = Date.distantPast
+        var interval: TimeInterval = 1
         var interfaces: [Interface] = []
         var buffer = [UInt8](repeating: 0, count: 2048)
         while isRunning {
-            if Date().timeIntervalSince(lastNotify) >= 30 {
+            if Date().timeIntervalSince(lastNotify) >= interval {
+                let firstAnnouncement = lastNotify == .distantPast
                 lastNotify = Date()
                 interfaces = Self.interfaces()
+                // Repeat the startup announcement in case the network was still coming up.
+                interval = firstAnnouncement || interfaces.isEmpty ? 1 : 30
                 for interface in interfaces {
                     // Re-joined every round: after a Wi-Fi drop the kernel forgets the membership even if the
                     // address comes back the same (joining again when still a member just fails harmlessly).
                     var request = ip_mreq(imr_multiaddr: in_addr(s_addr: inet_addr(CastDiscovery.multicastHost)), imr_interface: interface.address)
-                    setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &request, socklen_t(MemoryLayout<ip_mreq>.size))
+                    if setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &request, socklen_t(MemoryLayout<ip_mreq>.size)) != 0,
+                       errno != EADDRINUSE {
+                        Log.cast.error("cast: SSDP group join failed (errno \(errno))")
+                    }
                     announce(on: interface)
                 }
             }
@@ -686,7 +698,7 @@ private final class SSDPResponder: @unchecked Sendable {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buffer, buffer.count, 0, $0, &fromLength) }
             }
             guard isRunning, count > 0, let message = String(bytes: buffer[0 ..< count], encoding: .utf8) else { continue }
-            let targets = CastDiscovery.answers(toSearch: message)
+            let targets = CastDiscovery.answers(toSearch: message, uuid: uuid)
             guard !targets.isEmpty,
                   let interface = interfaces.first(where: { $0.address.s_addr & $0.mask.s_addr == from.sin_addr.s_addr & $0.mask.s_addr }) ?? interfaces.first
             else { continue }
@@ -700,7 +712,7 @@ private final class SSDPResponder: @unchecked Sendable {
         guard Self.isLatest(generation) else { return }
         for interface in Self.interfaces() {
             setMulticastInterface(interface)
-            for target in CastDiscovery.targets {
+            for target in CastDiscovery.targets + ["uuid:\(uuid)"] {
                 send(CastDiscovery.notify(target: target, uuid: uuid, location: location(interface), bootID: bootID, alive: false), to: Self.multicastAddress)
             }
         }
@@ -712,7 +724,7 @@ private final class SSDPResponder: @unchecked Sendable {
 
     private func announce(on interface: Interface) {
         setMulticastInterface(interface)
-        for target in CastDiscovery.targets {
+        for target in CastDiscovery.targets + ["uuid:\(uuid)"] {
             send(CastDiscovery.notify(target: target, uuid: uuid, location: location(interface), bootID: bootID), to: Self.multicastAddress)
         }
     }
@@ -734,11 +746,12 @@ private final class SSDPResponder: @unchecked Sendable {
     private func send(_ text: String, to address: sockaddr_in) {
         var address = address
         let bytes = Array(text.utf8)
-        _ = withUnsafePointer(to: &address) {
+        let sent = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 sendto(fd, bytes, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
+        if sent < 0 { Log.cast.error("cast: SSDP send failed (errno \(errno))") }
     }
 
     /// Active IPv4 interfaces on the local network (Ethernet / Wi-Fi), not loopback or tunnels.

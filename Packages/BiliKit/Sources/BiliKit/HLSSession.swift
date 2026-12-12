@@ -61,7 +61,14 @@ public final class HLSSession: @unchecked Sendable {
     /// Host that served each track's index, for errors and the debug panel.
     public var hosts: [String: String] { lock.withLock { _hosts } }
     public var audioInfo: AudioInitInfo? { lock.withLock { _audioInfo } }
-    public var audioFormat: StreamAudioFormat { audioInfo?.jocComplexity != nil ? .atmos : selection.audioFormat }
+    public var audioFormat: StreamAudioFormat { selection.resolvedAudioFormat(audioInfo) }
+    /// Keep an unverified API hint visible without inventing a JOC value in the HLS manifest.
+    public var audioTitle: String {
+        let info = audioInfo
+        if info == nil, selection.audioFormat == .atmos { return "杜比全景声（未验证）" }
+        return selection.resolvedAudioFormat(info).title
+    }
+
     public var lastError: String? { lock.withLock { _lastError } }
 
     // A pinned 真彩 HDR stream must not expose the low-resolution SDR trick-play
@@ -114,14 +121,30 @@ public final class HLSSession: @unchecked Sendable {
     }
 
     private func prepareAudio() async {
+        var info: AudioInitInfo?
         for candidate in trackURLs["a"] ?? [] {
             guard !Task.isCancelled else { return }
             guard let url = URL(string: candidate),
-                  let data = try? await fetch(url, selection.audio.initRange),
-                  let info = MP4Init.parseAudio(data) else { continue }
-            lock.withLock { _audioInfo = info }
-            return
+                  let data = try? await fetch(url, selection.audio.initRange) else { continue }
+            info = MP4Init.parseAudio(data)
+            if info != nil { break }
         }
+        if selection.audioIsAtmos, info?.jocComplexity == nil, let complexity = await probeJOC() {
+            // The channel count in dec3 may describe only the legacy core.
+            info = AudioInitInfo(jocComplexity: complexity)
+        }
+        lock.withLock { _audioInfo = info }
+    }
+
+    private func probeJOC() async -> Int? {
+        guard !Task.isCancelled,
+              let index = try? await segmentIndex("a", stream: selection.audio, startingAt: 0),
+              let first = index.segments.first, first.length > 0,
+              let candidate = lock.withLock({ servedURLs["a"] }), let url = URL(string: candidate),
+              !Task.isCancelled else { return nil }
+        let end = first.offset + min(first.length, 16 * 1024) - 1
+        guard let prefix = try? await fetch(url, first.offset ... end) else { return nil }
+        return EC3Probe.jocComplexity(in: prefix)
     }
 
     /// Resolved HLS attributes for a variant (parsed init when available, API heuristics otherwise).

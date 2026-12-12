@@ -208,7 +208,7 @@ public enum CastInterop {
 }
 
 public enum CastDiscovery {
-    public static let defaultName = "我的小电视"
+    public static let defaultName = "云视听小电视"
     public static let capability = 254
 
     public static func normalizedName(_ raw: String) -> String {
@@ -219,7 +219,10 @@ public enum CastDiscovery {
 
     private static func suffix(_ raw: String) -> String {
         var name = normalizedName(raw)
-        if name.hasPrefix(defaultName) { name.removeFirst(defaultName.count) }
+        for prefix in [defaultName, "我的小电视"] where name.hasPrefix(prefix) {
+            name.removeFirst(prefix.count)
+            break
+        }
         return String(name.trimmingCharacters(in: .whitespacesAndNewlines)
             .drop(while: { "-_ —·".contains($0) }).prefix(12))
     }
@@ -261,12 +264,19 @@ public enum CastDiscovery {
     }
 
     /// The targets a search (`ST`) should be answered with; empty when it isn't for us.
-    public static func answers(toSearch message: String) -> [String] {
-        let lines = message.components(separatedBy: "\r\n")
+    public static func answers(toSearch message: String, uuid: String? = nil) -> [String] {
+        let lines = message.split(whereSeparator: \.isNewline).map(String.init)
         guard lines.first?.uppercased().hasPrefix("M-SEARCH") == true,
               let st = header("ST", in: lines)
         else { return [] }
-        if st.lowercased() == "ssdp:all" { return targets }
+        let identity = uuid.map { "uuid:\($0)" }
+        if st.lowercased() == "ssdp:all" { return targets + [identity].compactMap { $0 } }
+        if let identity, st.caseInsensitiveCompare(identity) == .orderedSame { return [identity] }
+        // Older control points search for the service version they understand.
+        for version in 1 ... 2 {
+            let legacy = String(nirvanaService.dropLast()) + String(version)
+            if st.caseInsensitiveCompare(legacy) == .orderedSame { return [legacy] }
+        }
         return targets.filter { $0.caseInsensitiveCompare(st) == .orderedSame }
     }
 
@@ -304,7 +314,7 @@ public enum CastDiscovery {
     /// NirvanaControl, which together make the official app send `bilibili://projection` with the video's identity.
     public static func description(uuid: String, name: String, baseURL: String = "http://127.0.0.1:9958/") -> String {
         let suffix = suffix(name)
-        let model = "DanmuTV"
+        let model = defaultName
         let list = services.map { s in
             "<service><serviceType>\(s.type)</serviceType><serviceId>\(s.id)</serviceId>"
                 + "<controlURL>\(s.name)/action</controlURL><eventSubURL>\(s.name)/event</eventSubURL>"
@@ -325,7 +335,7 @@ public enum CastDiscovery {
         <modelURL>https://app.bilibili.com/</modelURL>
         <serialNumber>\(uuid.dropFirst(2).prefix(12))</serialNumber>
         <UDN>uuid:\(uuid)</UDN>
-        <X_brandName>\(model)</X_brandName>
+        <X_brandName>DanmuTV</X_brandName>
         <hostVersion>25</hostVersion><ottVersion>106400</ottVersion>
         <channelName>master</channelName><capability>\(capability)</capability>
         <dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC><dlna:X_DLNACAP>playcontainer-1-0</dlna:X_DLNACAP>

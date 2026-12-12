@@ -221,9 +221,7 @@ public enum API {
                                      sign: .wbi)["data"]
         guard let url = URL(string: d["durl"][0]["url"].stringValue) else { throw BiliError.invalidResponse }
         let quality = d["quality"].intValue
-        let qualities = d["accept_quality"].array.map(\.intValue)
-        let names = d["accept_description"].array.map(\.stringValue)
-        let name = qualities.firstIndex(of: quality).flatMap { names.indices.contains($0) ? names[$0] : nil } ?? "\(quality)"
+        let name = PlayInfo(d).qualityName(quality)
         return ProgressiveStream(url: url, quality: quality, qualityName: name,
                                  lastPlayTime: Double(d["last_play_time"].intValue) / 1000,
                                  isPreview: d["is_preview"].bool)

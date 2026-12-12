@@ -63,7 +63,26 @@ final class PlayInfoTests: XCTestCase {
         XCTAssertEqual(avc.indexRange, 1012 ... 1547)
         XCTAssertEqual(avc.frameRate, 25)
         XCTAssertEqual(avc.urls.count, 2, "base + backup")
-        XCTAssertEqual(info.qualityName(32), "清晰 480P")
+        XCTAssertEqual(info.qualityName(32), "480P 标清")
+        XCTAssertEqual(info.qualityName(112), "1080P 高码率")
+        XCTAssertEqual(info.qualityName(116), "1080P 60帧")
+        XCTAssertEqual(info.qualityName(80), "1080P 高清")
+    }
+
+    func testQualityLabelsMatchByIDAndKeepCastBadgeSeparate() {
+        let info = PlayInfo(JSON([
+            "accept_quality": [112, 80, 999],
+            "accept_description": ["高清 1080P+", "高清 1080P", "新档位"],
+            "support_formats": [
+                ["quality": 80, "new_description": " "],
+                ["quality": 112, "new_description": "1080P 高码率", "display_desc": "1080P", "superscript": "高码率"],
+                ["quality": 125, "new_description": "HDR 真彩"],
+            ],
+        ] as [String: Any]))
+        XCTAssertEqual(info.qualities.map(\.name), ["1080P 高码率", "1080P 高清", "新档位"])
+        XCTAssertEqual(info.qualityLabel(112).display, "1080P")
+        XCTAssertEqual(info.qualityLabel(112).badge, "高码率")
+        XCTAssertEqual(info.qualityName(125), "HDR 真彩")
     }
 
     func testParsesGroupedAndFlatSpecialAudio() throws {
@@ -76,6 +95,10 @@ final class PlayInfoTests: XCTestCase {
         let dolby = audio(30250, "ec-3")
         let flac = audio(30251, "fLaC")
         let video = fixture["dash"]["video"].raw ?? []
+        let unavailable = PlayInfo(JSON(["dash": ["video": video, "audio": [aac],
+                                                 "dolby": ["type": 2, "audio": NSNull()]]]))
+        XCTAssertTrue(unavailable.dolbyIsAtmos)
+        XCTAssertEqual(StreamSelector.select(unavailable, StreamPreferences())?.audioFormat, .aac)
         let grouped = PlayInfo(JSON(["dash": ["video": video, "audio": [aac],
                                              "dolby": ["type": 2, "audio": [dolby]], "flac": ["audio": flac]]]))
         XCTAssertTrue(grouped.hasDash)

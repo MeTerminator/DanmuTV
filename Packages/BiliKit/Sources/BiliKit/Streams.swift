@@ -72,6 +72,12 @@ public struct StreamSelection: Equatable, Sendable {
         self.thumbnailVideo = thumbnailVideo
     }
 
+    // API hints select the candidate track. Verify JOC in dec3 or the audio frames before signaling it in HLS.
+    func resolvedAudioFormat(_ info: AudioInitInfo?) -> StreamAudioFormat {
+        guard audio.isDolbyAudio else { return audioFormat }
+        return info?.jocComplexity != nil ? .atmos : .dolby
+    }
+
     public var audioFormat: StreamAudioFormat {
         if audio.isDolbyAudio { return audioIsAtmos ? .atmos : .dolby }
         return audio.isFLACAudio ? .lossless : .aac
@@ -240,16 +246,16 @@ public enum HLSPlaylist {
         var order = Array(selection.videos.indices)
         if let s = startVariant, order.contains(s) { order.removeAll { $0 == s }; order.insert(s, at: 0) }
         let audio = selection.audio
-        let format: StreamAudioFormat = audioInfo?.jocComplexity != nil ? .atmos : selection.audioFormat
+        let format: StreamAudioFormat = selection.resolvedAudioFormat(audioInfo)
         let audioCodecs: String
         let channels: String
         switch format {
         case .atmos:
             audioCodecs = "ec-3"
-            channels = "\(audioInfo?.jocComplexity ?? 16)/JOC"
+            channels = audioInfo?.jocComplexity.map { "\($0)/JOC" } ?? ""
         case .dolby:
             audioCodecs = "ec-3"
-            channels = String(audioInfo?.channels ?? 6)
+            channels = audioInfo?.channels.map(String.init) ?? ""
         case .lossless:
             audioCodecs = "fLaC"
             channels = String(audioInfo?.channels ?? 2)
@@ -258,9 +264,10 @@ public enum HLSPlaylist {
             channels = "2"
         }
         let name = format == .aac ? "立体声" : format.title
+        let channelAttribute = channels.isEmpty ? "" : #",CHANNELS="\#(channels)""#
         var lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"]
         for m in 0 ..< max(1, mirrors) {
-            lines.append(#"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud\#(m)",NAME="\#(name)",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="\#(channels)",URI="\#(audioURI(m))""#)
+            lines.append(#"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud\#(m)",NAME="\#(name)",DEFAULT=YES,AUTOSELECT=YES\#(channelAttribute),URI="\#(audioURI(m))""#)
         }
         for m in 0 ..< max(1, mirrors) {
             for i in order {

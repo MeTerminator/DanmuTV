@@ -93,6 +93,39 @@ public struct DashStream: Hashable, Sendable {
     }
 }
 
+/// The phone displays the resolution and its badge separately. tvOS uses the full title.
+public struct QualityLabel: Sendable {
+    public let title: String
+    public let display: String
+    public let badge: String
+
+    private static let defaults: [Int: (String, String, String)] = [
+        6: ("240P", "", ""), 16: ("360P", "流畅", ""), 32: ("480P", "标清", ""),
+        64: ("720P", "准高清", ""), 74: ("720P", "60帧", "60帧"),
+        80: ("1080P", "高清", ""), 112: ("1080P", "高码率", "高码率"),
+        116: ("1080P", "60帧", "60帧"), 120: ("4K", "超高清", ""),
+        125: ("真彩 HDR", "", ""), 126: ("杜比视界", "", ""), 127: ("8K", "超高清", ""),
+    ]
+
+    public init(_ id: Int) {
+        self.init(id, format: nil, legacy: nil)
+    }
+
+    init(_ id: Int, format: JSON?, legacy: String?) {
+        func text(_ key: String) -> String? {
+            guard let value = format?[key].string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty else { return nil }
+            return value
+        }
+        let fallback = Self.defaults[id]
+        let name = text("new_description")
+        display = text("display_desc") ?? fallback?.0 ?? name ?? legacy ?? String(id)
+        badge = text("superscript") ?? fallback?.2 ?? ""
+        let suffix = badge.isEmpty ? (fallback?.1 ?? "") : badge
+        title = name ?? (suffix.isEmpty ? display : "\(display) \(suffix)")
+    }
+}
+
 /// Everything `playurl` returns that playback needs.
 public struct PlayInfo: Sendable {
     public var videos: [DashStream]
@@ -105,6 +138,7 @@ public struct PlayInfo: Sendable {
     public var duration: Double
     /// qn → display name, e.g. 80 → "1080P 高清", in the server's order (best first).
     public var qualities: [(id: Int, name: String)]
+    private var labels: [Int: QualityLabel] = [:]
     /// Single-file fallback when the video has no DASH (old uploads).
     public var progressiveURL: String?
     public var lastPlayTime: Double
@@ -130,7 +164,16 @@ public struct PlayInfo: Sendable {
         duration = dash["duration"].double ?? Double(d["timelength"].intValue) / 1000
         let ids = d["accept_quality"].array.map(\.intValue)
         let names = d["accept_description"].array.map(\.stringValue)
-        qualities = ids.enumerated().map { i, id in (id, names.indices.contains(i) ? names[i] : String(id)) }
+        var parsed: [Int: QualityLabel] = [:]
+        for format in d["support_formats"].array {
+            guard let id = format["quality"].int, id > 0 else { continue }
+            parsed[id] = QualityLabel(id, format: format, legacy: nil)
+        }
+        qualities = ids.enumerated().map { i, id in
+            let label = parsed[id] ?? QualityLabel(id, format: nil, legacy: names.indices.contains(i) ? names[i] : nil)
+            return (id, label.title)
+        }
+        labels = parsed
         progressiveURL = d["durl"][0]["url"].string
         lastPlayTime = Double(d["last_play_time"].intValue) / 1000
         lastPlayCID = d["last_play_cid"].intValue
@@ -138,12 +181,9 @@ public struct PlayInfo: Sendable {
         skips = SkipRange.parse(clips: d["clip_info_list"], skip: JSON(nil))
     }
 
-    public func qualityName(_ id: Int) -> String {
-        qualities.first { $0.id == id }?.name ?? Self.defaultQualityNames[id] ?? String(id)
+    public func qualityLabel(_ id: Int) -> QualityLabel {
+        labels[id] ?? QualityLabel(id, format: nil, legacy: qualities.first { $0.id == id }?.name)
     }
 
-    static let defaultQualityNames: [Int: String] = [
-        6: "240P", 16: "360P", 32: "480P", 64: "720P", 74: "720P60", 80: "1080P", 112: "1080P+",
-        116: "1080P60", 120: "4K", 125: "HDR", 126: "杜比视界", 127: "8K",
-    ]
+    public func qualityName(_ id: Int) -> String { qualityLabel(id).title }
 }

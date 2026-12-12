@@ -68,7 +68,7 @@ final class RedundantMasterTests: XCTestCase {
         let lines = master.split(separator: "\n").map(String.init)
         XCTAssertEqual(lines.filter { $0.hasPrefix("#EXT-X-MEDIA:") }.count, 2)
         XCTAssertTrue(master.contains(#"GROUP-ID="aud1""#))
-        XCTAssertTrue(master.contains(#"CHANNELS="6""#), "E-AC-3")
+        XCTAssertFalse(master.contains("CHANNELS="), "Unknown E-AC-3 channel count")
         XCTAssertTrue(master.contains(#"NAME="杜比音效""#))
         // Primary mirror's variants first, then the backups (HLS redundant streams).
         XCTAssertEqual(lines.filter { !$0.hasPrefix("#") }, ["v0m0", "v1m0", "v0m1", "v1m1"])

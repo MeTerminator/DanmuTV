@@ -49,7 +49,7 @@ final class CastTests: RemoteTestCase {
         phone.command("GetTvInfo")
         XCTAssertTrue(phone.waitFor(timeout: 3) { frame in
             frame.kind == 0xC0 && frame.sequence == 1 &&
-                (frame.json?["deviceName"] as? String)?.hasPrefix("我的小电视") == true &&
+                (frame.json?["deviceName"] as? String)?.hasPrefix("云视听小电视") == true &&
                 (frame.json?["deviceId"] as? String)?.hasPrefix("XY") == true &&
                 frame.json?["capability"] as? Int == 254
         })

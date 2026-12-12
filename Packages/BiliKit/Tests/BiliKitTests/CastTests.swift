@@ -103,6 +103,15 @@ final class CastTests: XCTestCase {
         XCTAssertEqual(CastDiscovery.answers(toSearch: "NOTIFY * HTTP/1.1\r\nNT: upnp:rootdevice\r\n\r\n"), [])
     }
 
+    func testLegacyAndTargetedSearch() {
+        let legacy = "urn:app-bilibili-com:service:NirvanaControl:2"
+        XCTAssertEqual(CastDiscovery.answers(toSearch: "M-SEARCH * HTTP/1.1\nst: \(legacy)\n\n"), [legacy])
+        let search = "M-SEARCH * HTTP/1.1\r\nST: uuid:abc\r\n\r\n"
+        XCTAssertEqual(CastDiscovery.answers(toSearch: search, uuid: "abc"), ["uuid:abc"])
+        XCTAssertTrue(CastDiscovery.answers(toSearch: search, uuid: "other").isEmpty)
+        XCTAssertEqual(CastDiscovery.displayName(device: "我的小电视-客厅"), "云视听小电视客厅")
+    }
+
     func testSearchResponse() {
         let text = CastDiscovery.searchResponse(target: CastDiscovery.deviceType, uuid: "XYABC", location: "http://10.0.0.2:9958/description.xml")
         XCTAssertTrue(text.hasPrefix("HTTP/1.1 200 OK\r\n"))
@@ -114,8 +123,8 @@ final class CastTests: XCTestCase {
 
     func testDescriptionListsTheServicesTheAppNeeds() throws {
         let xml = CastDiscovery.description(uuid: "abc", name: CastDiscovery.displayName(device: "<Living>"))
-        for field in ["<manufacturer>Bilibili Inc.</manufacturer>", "<UDN>uuid:abc</UDN>", "<friendlyName>我的小电视&lt;Living&gt;</friendlyName>",
-                      "<modelName>DanmuTV</modelName>", "<X_brandName>DanmuTV</X_brandName>",
+        for field in ["<manufacturer>Bilibili Inc.</manufacturer>", "<UDN>uuid:abc</UDN>", "<friendlyName>云视听小电视&lt;Living&gt;</friendlyName>",
+                      "<modelName>云视听小电视</modelName>", "<X_brandName>DanmuTV</X_brandName>",
                       CastDiscovery.nirvanaService, CastDiscovery.renderingService, CastDiscovery.connectionService,
                       "<controlURL>AVTransport/action</controlURL>", "<SCPDURL>dlna/NirvanaControl.xml</SCPDURL>"]
         {
@@ -137,10 +146,10 @@ final class CastTests: XCTestCase {
         let id = CastDiscovery.makeDeviceID()
         XCTAssertTrue(CastDiscovery.validDeviceID(id))
         XCTAssertFalse(CastDiscovery.validDeviceID(UUID().uuidString))
-        XCTAssertEqual(CastDiscovery.displayName(device: " 我的小电视--客厅 "), "我的小电视客厅")
+        XCTAssertEqual(CastDiscovery.displayName(device: " 云视听小电视--客厅 "), "云视听小电视客厅")
         let xml = CastDiscovery.description(uuid: id, name: "")
-        XCTAssertTrue(xml.contains("<modelName>DanmuTV</modelName>"))
-        XCTAssertTrue(xml.contains("<friendlyName>我的小电视</friendlyName>"))
+        XCTAssertTrue(xml.contains("<modelName>云视听小电视</modelName>"))
+        XCTAssertTrue(xml.contains("<friendlyName>云视听小电视</friendlyName>"))
         XCTAssertTrue(xml.contains("<capability>254</capability>"))
     }
 
