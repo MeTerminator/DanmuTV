@@ -358,10 +358,54 @@ public enum CRC32 {
 // MARK: Endpoints
 
 extension API {
-    /// 直播推荐 (works logged out).
+    public struct LiveFeed: Sendable {
+        public let favorites: [LiveRoom]
+        public let rooms: [LiveRoom]
+        public let hasMore: Bool
+
+        init(_ data: JSON) throws {
+            guard data["card_list"].raw is [Any] else { throw BiliError.invalidResponse }
+            var favorites: [LiveRoom] = []
+            var rooms: [LiveRoom] = []
+            var seen = Set<Int>()
+            for card in data["card_list"].array {
+                let type = card["card_type"].stringValue
+                let content = card["card_data"][type]
+                switch type {
+                case "my_idol_v1":
+                    for item in content["list"].array {
+                        let room = LiveRoom(item)
+                        guard room.roomID > 0, room.isLive, seen.insert(room.roomID).inserted else { continue }
+                        favorites.append(room)
+                    }
+                case "small_card_v1":
+                    guard !content["is_ad"].bool else { continue }
+                    var room = LiveRoom(content)
+                    if room.roomID == 0 { room.roomID = content["id"].intValue }
+                    guard room.roomID > 0, room.isLive else { continue }
+                    room.online = content["watched_show"]["num"].int ?? room.online
+                    rooms.append(room)
+                default:
+                    continue
+                }
+            }
+            self.favorites = favorites
+            self.rooms = rooms
+            hasMore = data["has_more"].bool
+        }
+    }
+
+    /// The mobile live home returns the avatar strip and the first feed page together.
+    public static func liveFeed(page: Int) async throws -> LiveFeed {
+        let data = try await client.get("https://api.live.bilibili.com/xlive/app-interface/v2/index/feed", [
+            "build": String(mobileBuild), "device": "phone", "platform": "ios", "device_name": "iPhone",
+            "page": String(page), "page_size": "20", "scale": "2",
+        ], sign: .app)["data"]
+        return try LiveFeed(data)
+    }
+
     public static func liveRecommend() async throws -> [LiveRoom] {
-        try await client.get("https://api.live.bilibili.com/xlive/web-interface/v1/webMain/getMoreRecList", ["platform": "web"])["data"]["recommend_room_list"]
-            .array.map(LiveRoom.init)
+        try await liveFeed(page: 1).rooms
     }
 
     /// Followed streamers, live ones first.

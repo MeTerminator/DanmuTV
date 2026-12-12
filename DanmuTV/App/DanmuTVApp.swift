@@ -9,7 +9,7 @@ struct DanmuTVApp: App {
     init() {
         URLCache.shared = URLCache(memoryCapacity: 64 << 20, diskCapacity: 512 << 20)
         PictureInPicture.configureAudioSession()
-        // Another profile's 继续观看 must not stay on the Home screen; the home shelf rewrites it for the new one.
+        // Another profile's 继续观看 must not stay on the Home screen.
         NotificationCenter.default.addObserver(forName: .accountChanged, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { TopShelf.update([]) }
         }
@@ -104,6 +104,13 @@ struct RootView: View {
             #endif
             CastReceiver.shared.start()
             await accounts.refreshTokenIfNeeded()
+        }
+        .task(id: accounts.currentNeedsReLogin ? nil : accounts.currentID) { await TopShelf.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .playerDismissed)) { _ in
+            Task { await TopShelf.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .autoRefresh)) { _ in
+            Task { await TopShelf.refresh() }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
@@ -240,11 +247,6 @@ struct BrowseStack<Content: View>: View {
                 .navigationDestination(for: UserRoute.self) { UserSpaceView(route: $0) }
                 .navigationDestination(for: FavFolder.self) { FolderPage(folder: $0) }
                 .navigationDestination(for: LibraryRoute.self) { LibraryPage(route: $0) }
-                .navigationDestination(for: FeedRoute.self) { route in
-                    switch route {
-                    case .popular: PopularView(asPage: true)
-                    }
-                }
                 .navigationDestination(for: SMBLocation.self) { SMBFolderView(location: $0) }
                 .navigationDestination(for: CommentsRoute.self) { CommentsPage(route: $0) }
                 .navigationDestination(for: CommentThreadRoute.self) { CommentThreadPage(route: $0) }

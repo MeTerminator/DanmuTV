@@ -2,10 +2,10 @@ import XCTest
 
 /// Card long-press menu (稍后再看 / 不感兴趣 / UP 主页). The simulator is logged out; account-backed parts are checked on device.
 final class CardMenuTests: RemoteTestCase {
-    /// Focus the first card of the feed grid below the stage and shelves.
+    /// Focus the first card of the feed grid below the stage.
     private func focusFeedCard() {
         launch("danmutv://tab/recommend", settle: 8)
-        for _ in 0..<3 { press(.down, wait: 1.2) }
+        for _ in 0..<2 { press(.down, wait: 1.2) }
     }
 
     private func element(_ label: String) -> XCUIElement {

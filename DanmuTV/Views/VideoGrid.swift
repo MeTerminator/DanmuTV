@@ -193,12 +193,12 @@ struct VideoGrid<Header: View>: View {
     private let grid: PagedGrid<VideoItem, VideoCard, Header>
 
     /// `stage`: the first videos open the page on a stage carrying `label` (e.g. 为你推荐), and the grid
-    /// below is headed `gridTitle`; `shelves` is placed between the two.
+    /// below is headed `gridTitle`.
     init(autoRefresh: Bool = false, emptyMessage: String = "这里还什么都没有", stage: (label: String, gridTitle: String)? = nil,
-         shelves: (() -> AnyView)? = nil, dislikes: Bool = false, fetch: @escaping PageFetcher, @ViewBuilder header: () -> Header)
+         dislikes: Bool = false, fetch: @escaping PageFetcher, @ViewBuilder header: () -> Header)
     {
         let lead: (([VideoItem]) -> AnyView)? = stage.map { stage in
-            { items in AnyView(VideoStage(items: items, label: stage.label, gridTitle: stage.gridTitle, shelves: shelves)) }
+            { items in AnyView(VideoStage(items: items, label: stage.label, gridTitle: stage.gridTitle)) }
         }
         // Live rooms have no detail page to open, so they stay in the grid.
         grid = PagedGrid(autoRefresh: autoRefresh, emptyMessage: emptyMessage, leadCount: 5, isLead: { $0.liveRoomID == 0 }, lead: lead,
@@ -213,26 +213,23 @@ struct VideoGrid<Header: View>: View {
 
 extension VideoGrid where Header == EmptyView {
     init(autoRefresh: Bool = false, emptyMessage: String = "这里还什么都没有", stage: (label: String, gridTitle: String)? = nil,
-         shelves: (() -> AnyView)? = nil, dislikes: Bool = false, fetch: @escaping PageFetcher)
+         dislikes: Bool = false, fetch: @escaping PageFetcher)
     {
-        self.init(autoRefresh: autoRefresh, emptyMessage: emptyMessage, stage: stage, shelves: shelves, dislikes: dislikes, fetch: fetch) { EmptyView() }
+        self.init(autoRefresh: autoRefresh, emptyMessage: emptyMessage, stage: stage, dislikes: dislikes, fetch: fetch) { EmptyView() }
     }
 }
 
-/// The lead videos of a page on the stage, then optional shelves and the heading of the grid below.
+/// The lead videos of a page on the stage, then the heading of the grid below.
 struct VideoStage: View {
     let items: [VideoItem]
     let label: String
     let gridTitle: String
-    var shelves: (() -> AnyView)?
 
     var body: some View {
-        // Zero spacing: shelves that have nothing to show take no room.
         VStack(alignment: .leading, spacing: 0) {
             Stage(entries: items.map { Self.entry($0, label: label) }) { entry in
                 PlayerLauncher.playVideo(bvid: entry.value.bvid, aid: entry.value.aid)
             }
-            if let shelves { shelves() }
             SectionHeader(title: gridTitle).padding(.top, Theme.Spacing.section)
         }
     }

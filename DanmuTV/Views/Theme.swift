@@ -124,11 +124,6 @@ struct UserRoute: Hashable {
     var name: String
 }
 
-/// Full lists pushed from a home shelf.
-enum FeedRoute: Hashable {
-    case popular
-}
-
 // MARK: Ambient backdrop
 
 /// The artwork currently colouring the screen: set by whatever card is focused or page is open.
@@ -922,7 +917,7 @@ private struct ActionButtonLabel: View {
     }
 }
 
-private struct ActionButtonStyle: ButtonStyle {
+struct ActionButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.94 : 1)

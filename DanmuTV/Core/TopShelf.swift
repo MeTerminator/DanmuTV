@@ -6,6 +6,17 @@ import TVServices
 enum TopShelf {
     private static var last: [ContinueWatchingShelf.Entry]?
 
+    static func refresh() async {
+        let accounts = AccountStore.shared
+        guard let mid = accounts.currentID, !accounts.currentNeedsReLogin else {
+            update([])
+            return
+        }
+        guard let history = try? await API.history(after: API.HistoryCursor()).items,
+              !Task.isCancelled, accounts.currentID == mid, !accounts.currentNeedsReLogin else { return }
+        update(ContinueWatchingShelf.entries(from: history))
+    }
+
     static func update(_ entries: [ContinueWatchingShelf.Entry]) {
         guard entries != last else { return }
         last = entries

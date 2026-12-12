@@ -101,6 +101,27 @@ final class LiveStreamTests: XCTestCase {
         XCTAssertEqual(i.preferredStream(useVLC: true, allowHEVC: false)?.format, "flv", "VLC takes FLV")
     }
 
+    func testMobileLiveFeed() throws {
+        let data = Data("""
+        {"has_more":1,"card_list":[
+          {"card_type":"my_idol_v1","card_data":{"my_idol_v1":{"list":[
+            {"roomid":8,"uname":"甲"},{"roomid":4,"uname":"乙"},{"roomid":8},{"roomid":3,"live_status":0}
+          ]}}},
+          {"card_type":"area_entrance_v1"},
+          {"card_type":"small_card_v1","card_data":{"small_card_v1":{"id":9,"is_ad":1}}},
+          {"card_type":"small_card_v1","card_data":{"small_card_v1":{
+            "id":12,"area_name":"游戏","online":5,"watched_show":{"num":42}
+          }}}
+        ]}
+        """.utf8)
+        let feed = try API.LiveFeed(JSON(data: data))
+        XCTAssertEqual(feed.favorites.map(\.roomID), [8, 4])
+        XCTAssertEqual(feed.rooms.map(\.roomID), [12])
+        XCTAssertEqual(feed.rooms.first?.area, "游戏")
+        XCTAssertEqual(feed.rooms.first?.online, 42)
+        XCTAssertTrue(feed.hasMore)
+    }
+
     func testRoomParsing() {
         let room = LiveRoom(JSON(["roomid": 5, "title": "<em>标题</em>", "user_cover": "", "keyframe": "//i0/k.jpg",
                                   "uname": "主播", "face": "//i0/f.jpg", "online": 12, "live_status": 0] as [String: Any]))

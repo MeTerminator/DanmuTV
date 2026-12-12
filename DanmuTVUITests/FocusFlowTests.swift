@@ -28,9 +28,9 @@ final class FocusFlowTests: RemoteTestCase {
         press(.left)
         XCTAssertEqual(focusedLabel, "播放")
         press(.down)
-        XCTAssertTrue(focusedLabel.contains("、"), "Down from the stage should reach the first shelf, got '\(focusedLabel)'")
+        XCTAssertTrue(focusedLabel.contains("、"), "Down from the stage should reach the recommendation grid, got '\(focusedLabel)'")
         press(.up)
-        XCTAssertEqual(focusedLabel, "播放", "Up from the shelf should return to 播放")
+        XCTAssertEqual(focusedLabel, "播放", "Up from the grid should return to 播放")
         press(.up)
         XCTAssertEqual(focusedLabel, "推荐", "Up from 播放 should reach the tab bar")
         shot("flow-home")
@@ -51,9 +51,12 @@ final class FocusFlowTests: RemoteTestCase {
         XCTAssertEqual(focusedLabel, "播放", "One Menu press should close the (single) player")
     }
 
-    /// Down must keep going past the shelves into the feed grid (lazy cells used to trap focus on the last shelf).
+    /// Down should move directly from the stage into the feed grid.
     func testHomeScrollsIntoFeed() {
         launch("danmutv://tab/recommend", settle: 8)
+        XCTAssertTrue(app.staticTexts["更多推荐"].exists)
+        XCTAssertFalse(app.staticTexts["接着上次看到的地方"].exists)
+        XCTAssertFalse(app.staticTexts["大家都在看"].exists)
         var labels: [String] = []
         for _ in 0..<5 {
             press(.down, wait: 1.2)
@@ -61,7 +64,6 @@ final class FocusFlowTests: RemoteTestCase {
         }
         log("home down \(labels)")
         XCTAssertEqual(Set(labels.suffix(3)).count, 3, "Each Down should move to a new row: \(labels)")
-        XCTAssertTrue(app.staticTexts["更多推荐"].exists || labels.count == 5)
     }
 
     // MARK: 排行榜

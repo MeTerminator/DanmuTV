@@ -18,89 +18,30 @@ private final class MobileFeedCursor {
     }
 }
 
-/// 推荐: the lead recommendations on the stage, 继续观看 and 热门 shelves, then the feed.
+/// 推荐: featured videos followed by the recommendation grid.
 struct RecommendView: View {
     @State private var cursor = MobileFeedCursor()
     @Environment(AccountStore.self) private var accounts
 
     var body: some View {
         let cursor = cursor
-        let loggedIn = accounts.isLoggedIn && !accounts.currentNeedsReLogin
-        VideoGrid(stage: ("为你推荐", "更多推荐"), shelves: { AnyView(HomeShelves(showsContinueWatching: loggedIn)) }, dislikes: true) { page in
+        VideoGrid(stage: ("为你推荐", "更多推荐"), dislikes: true) { page in
             try await cursor.fetch(.recommend, page: page)
         }
         .id(accounts.currentID)
     }
 }
 
-/// 继续观看 (unfinished history) and today's 热门, refreshed with the tab.
-private struct HomeShelves: View {
-    let showsContinueWatching: Bool
-    @Environment(\.tabReselectCount) private var tabReselectCount
-    @Environment(AppSettings.self) private var settings
-    @State private var unfinished: [HistoryEntry] = []
-    @State private var popular: [VideoItem] = []
-
-    var body: some View {
-        // A VStack (not a Group): modifiers on an empty Group have nothing to attach to, so its task never runs.
-        VStack(alignment: .leading, spacing: 0) {
-            if !unfinished.isEmpty {
-                Shelf(title: "继续观看", subtitle: "接着上次看到的地方") {
-                    ForEach(unfinished.prefix(12)) { HistoryCard(entry: $0).frame(width: Theme.videoCardWidth) }
-                    SeeAllCard(value: LibraryRoute.history, title: "全部历史")
-                }
-                .padding(.top, Theme.Spacing.section)
-            }
-            if !popular.isEmpty {
-                Shelf(title: "热门", subtitle: "大家都在看") {
-                    ForEach(popular.prefix(12)) { VideoCard(item: $0).frame(width: Theme.videoCardWidth) }
-                    SeeAllCard(value: FeedRoute.popular)
-                }
-                .padding(.top, Theme.Spacing.section)
-            }
-        }
-        .task(id: "\(showsContinueWatching)-\(settings.popularAnonymous)") { await load() }
-        .onChange(of: tabReselectCount) { Task { await load() } }
-        .onReceive(NotificationCenter.default.publisher(for: .autoRefresh)) { _ in Task { await load() } }
-        .onReceive(NotificationCenter.default.publisher(for: .playerDismissed)) { _ in
-            if showsContinueWatching { Task { await loadHistory() } }
-        }
-        // Profile switch: logged in before and after, so the task id above doesn't change.
-        .onReceive(NotificationCenter.default.publisher(for: .accountChanged)) { _ in Task { await load() } }
-    }
-
-    private func load() async {
-        async let p = try? await API.popular(page: 1, anonymous: settings.popularAnonymous).items
-        if showsContinueWatching {
-            await loadHistory()
-        } else {
-            unfinished = []
-            TopShelf.update([])
-        }
-        popular = await p ?? []
-    }
-
-    private func loadHistory() async {
-        let history = (try? await API.history(after: API.HistoryCursor()).items) ?? []
-        unfinished = history.filter { $0.progress >= 0 && ($0.item.duration == 0 || $0.progress < $0.item.duration - 10) }
-        TopShelf.update(ContinueWatchingShelf.entries(from: history))
-    }
-}
-
 struct PopularView: View {
     @State private var cursor = MobileFeedCursor()
     @Environment(AppSettings.self) private var settings
-    /// Pushed from the home shelf: no stage, a title instead.
-    var asPage = false
 
     var body: some View {
         let cursor = cursor
         let anonymous = settings.popularAnonymous
-        VideoGrid(autoRefresh: true, stage: asPage ? nil : ("热门", "更多热门"), fetch: { page in
+        VideoGrid(autoRefresh: true, stage: ("热门", "更多热门")) { page in
             try await cursor.fetch(.popular(anonymous: anonymous), page: page)
-        }, header: {
-            if asPage { PageTitle(title: "热门", subtitle: "综合热门，实时更新") }
-        })
+        }
         .id(anonymous)
     }
 }
@@ -401,18 +342,112 @@ struct FollowingLiveShelf: View {
     }
 }
 
-/// 直播: followed streamers who are live, then recommended rooms.
+/// A separate grid per profile keeps the avatar strip and room feed in sync.
 struct LiveView: View {
     @Environment(AccountStore.self) private var accounts
 
     var body: some View {
+        LiveHome().id(accounts.currentID)
+    }
+}
+
+private struct LiveHome: View {
+    @State private var favorites: [LiveRoom] = []
+    @State private var generation = 0
+
+    var body: some View {
         PagedGrid(autoRefresh: true, emptyMessage: "暂时没有推荐的直播", fetch: { page in
-            page == 1 ? (try await API.liveRecommend(), false) : ([], false)
+            if page == 1 { generation += 1 }
+            let current = generation
+            let feed = try await API.liveFeed(page: page)
+            try Task.checkCancellation()
+            guard current == generation else { throw CancellationError() }
+            if page == 1 { favorites = feed.favorites }
+            return (feed.rooms, feed.hasMore)
         }, header: {
-            VStack(alignment: .leading, spacing: 0) {
-                PageTitle(title: "直播", subtitle: "正在直播的主播")
-                if accounts.isLoggedIn { FollowingLiveShelf().id(accounts.currentID) }
+            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
+                if !favorites.isEmpty {
+                    Shelf(title: "我的关注与常看", subtitle: "\(favorites.count) 人正在直播") {
+                        ForEach(favorites) { LiveHostButton(room: $0) }
+                    }
+                }
+                SectionHeader(title: "直播推荐")
             }
-        }, card: { LiveRoomCard(room: $0) })
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, Theme.Spacing.m)
+        }, card: { LiveFeedCard(room: $0) })
+    }
+}
+
+private struct LiveHostButton: View {
+    let room: LiveRoom
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Button { LiveLauncher.open(room) } label: {
+            VStack(spacing: Theme.Spacing.s) {
+                Avatar(url: room.face, size: 118)
+                    .padding(5)
+                    .overlay(Circle().stroke(focused ? .white : Theme.accent, lineWidth: focused ? 6 : 3))
+                    .overlay(alignment: .bottom) {
+                        Label("直播中", systemImage: "waveform")
+                            .font(Theme.Font.badge)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(Theme.accentDeep, in: Capsule())
+                            .offset(y: 6)
+                    }
+                    .scaleEffect(focused ? 1.1 : 1, anchor: .bottom)
+                Text(room.uname).font(Theme.Font.meta).lineLimit(1)
+                    .foregroundStyle(focused ? .white : Theme.textSecondary)
+            }
+            .frame(width: 168)
+            .animation(Theme.motion, value: focused)
+        }
+        .buttonStyle(ActionButtonStyle())
+        .focusEffectDisabled()
+        .focused($focused)
+        .ambient(room.cover, when: focused)
+        .accessibilityLabel("\(room.uname)，\(room.title)，直播中")
+    }
+}
+
+private struct LiveFeedCard: View {
+    let room: LiveRoom
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+            Button { LiveLauncher.open(room) } label: {
+                CoverImage(url: room.cover)
+                    .overlay(alignment: .bottom) {
+                        HStack {
+                            if room.online > 0 {
+                                Label(BiliText.formatCount(room.online), systemImage: "eye")
+                            }
+                            Spacer()
+                            Text(room.area).lineLimit(1)
+                        }
+                        .font(Theme.Font.badge)
+                        .foregroundStyle(.white)
+                        .padding(14)
+                        .padding(.top, Theme.Spacing.m)
+                        .background(LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom))
+                    }
+            }
+            .buttonStyle(.card)
+            .focused($focused)
+            .ambient(room.cover, when: focused)
+            .accessibilityLabel("\(room.title)、\(room.uname)、\(room.area)")
+            HStack(spacing: 12) {
+                Avatar(url: room.face, size: 56)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(room.title).font(Theme.Font.card).foregroundStyle(focused ? .white : Theme.textSecondary)
+                    Text(room.uname).font(Theme.Font.meta).foregroundStyle(Theme.textTertiary)
+                }
+                .lineLimit(1)
+            }
+        }
     }
 }
