@@ -59,6 +59,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private let overlay = PlayerOverlayView()
     /// 高能进度条 above the scrubber (shown with the transport bar), and its busiest moments as markers.
     private let heatBar = HeatBarView()
+    private weak var lastTransportTool: UIView?
     private var backStartedWithControls = false
     private var transportBarTransition = 0
     private var transportBarVisible = false {
@@ -121,8 +122,8 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     init(request: PlayRequest, initialLookup: Task<PlayInfo, Error>? = nil) {
         self.initialLookup = initialLookup
-        manualQuality = request.castQuality ?? AppSettings.shared.preferredQuality
-        manualAudio = AppSettings.shared.preferredAudio
+        manualQuality = request.castQuality ?? (Self.temporaryTracks ? nil : AppSettings.shared.preferredQuality)
+        manualAudio = Self.temporaryTracks ? nil : AppSettings.shared.preferredAudio
         phase = .starting(PlaybackTarget(request: request, story: nil))
         super.init(nibName: nil, bundle: nil)
     }
@@ -190,6 +191,30 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         if UserDefaults.standard.bool(forKey: "debugPanel") { setDebug(true) }
         #endif
         startLoading(.resume)
+    }
+
+    // The scrubber and unobstructed video share the same full-screen focus item.
+    // Keep a weak reference to the last tool so we can check the actual bar after a menu rebuild.
+    override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
+        super.didUpdateFocus(in: context, with: coordinator)
+        if let tool = context.nextFocusedView, tool.isDescendant(of: view),
+           !tool.isDescendant(of: overlay),
+           tool.convert(tool.bounds, to: view).minY > view.bounds.midY {
+            lastTransportTool = tool
+        }
+        #if DEBUG
+        DispatchQueue.main.async { [weak self] in self?.updateTestMarker() }
+        #endif
+    }
+
+    private var transportToolVisible: Bool {
+        guard let tool = lastTransportTool, tool.window != nil, tool.isDescendant(of: view) else { return false }
+        var ancestor: UIView? = tool
+        while let current = ancestor, current !== view {
+            if current.isHidden || current.alpha < 0.01 { return false }
+            ancestor = current.superview
+        }
+        return view.bounds.intersects(tool.convert(tool.bounds, to: view))
     }
 
     override func viewDidLayoutSubviews() {
@@ -604,6 +629,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         let seconds = player?.currentTime().seconds ?? 0
         let position = seconds.isFinite ? Int(seconds) : 0
         testMarker.accessibilityValue = "bvid=\(request.bvid);rate=\(player?.rate ?? 0);status=\(status);controls=\(transportBarVisible);boost=\(lastBoost);pos=\(position);cid=\(request.cid);id=\(ObjectIdentifier(self).hashValue);mask=\(overlay.appliedMaskTime);dur=\(Int(playInfo?.duration ?? 0));story=\(story?.edge.edgeID ?? -1);depth=\(story?.history.count ?? 0)"
+        testMarker.accessibilityValue? += ";tool=\(transportToolVisible);qualityChosen=\(manualQuality != nil);audioChosen=\(manualAudio != nil)"
     }
     #endif
 
@@ -1059,9 +1085,18 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                       options: .singleSelection, children: choices)
     }
 
+    // UI tests change tracks without overwriting the viewer’s preferences.
+    private static var temporaryTracks: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: "temporaryTracks")
+        #else
+        false
+        #endif
+    }
+
     private func selectAudio(_ format: StreamAudioFormat?) {
         guard !isSwitchingPage, format != manualAudio || !fallbacks.failedAudioFormats.isEmpty, playInfo != nil else { return }
-        AppSettings.shared.preferredAudio = format
+        if !Self.temporaryTracks { AppSettings.shared.preferredAudio = format }
         manualAudio = format
         fallbacks.failedAudioFormats = []
         startLoading(.current, switchingTrack: true)
@@ -1476,7 +1511,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private func selectQuality(_ id: Int?, remember: Bool = true) {
         guard !isSwitchingPage else { return }
-        if remember { AppSettings.shared.preferredQuality = id }
+        if remember && !Self.temporaryTracks { AppSettings.shared.preferredQuality = id }
         guard id != manualQuality || fallbacks.belowQuality != nil || fallbacks.forceAVC else { return }
         manualQuality = id
         fallbacks.belowQuality = nil
@@ -1685,7 +1720,7 @@ extension PlayerViewController: UIGestureRecognizerDelegate {
     func gestureRecognizer(_: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
         // AVKit can hide the bar between key down and the dismissal request.
         // Observe each Back press without competing with native menus or scrubbing.
-        if press.type == .menu { backStartedWithControls = transportBarVisible }
+        if press.type == .menu { backStartedWithControls = transportBarVisible || transportToolVisible }
         return false
     }
 }
@@ -1693,7 +1728,7 @@ extension PlayerViewController: UIGestureRecognizerDelegate {
 extension PlayerViewController: AVPlayerViewControllerDelegate {
     func playerViewControllerShouldDismiss(_: AVPlayerViewController) -> Bool {
         guard !tornDown, !PictureInPicture.keeps(self) else { return true }
-        guard transportBarVisible else { return !backStartedWithControls }
+        guard transportBarVisible || transportToolVisible else { return !backStartedWithControls }
 
         // Back should clear the title and scrubber before it can close playback.
         // Re-enable native controls on the next run loop so the remote can reveal them again.
@@ -1723,6 +1758,7 @@ extension PlayerViewController: AVPlayerViewControllerDelegate {
 
     func playerViewControllerWillStartPictureInPicture(_: AVPlayerViewController) {
         PictureInPicture.willStart(self)
+        lastTransportTool = nil
         backStartedWithControls = false
         transportBarVisible = false
         heatBar.alpha = 0

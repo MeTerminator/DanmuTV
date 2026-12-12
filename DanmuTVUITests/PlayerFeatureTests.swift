@@ -50,6 +50,33 @@ final class PlayerFeatureTests: RemoteTestCase {
         waitForPlaying()
     }
 
+    func testBackAfterQualityChange() { checkBackAfterTrackChange(audio: false) }
+
+    func testBackAfterAudioChange() { checkBackAfterTrackChange(audio: true) }
+
+    private func checkBackAfterTrackChange(audio: Bool) {
+        play(["-startAt", "12", "-temporaryTracks", "YES"])
+        let id = state()["id"]
+        press(.playPause)
+        press(.up)
+        if audio { press(.right) }
+        press(.select)
+        press(.down, audio ? 1 : 2)
+        press(.select, wait: 3)
+        XCTAssertEqual(state()[audio ? "audioChosen" : "qualityChosen"], "true")
+        press(.menu)
+        guard marker.exists else { return XCTFail("Back from the toolbar exited playback") }
+        XCTAssertEqual(state()["tool"], "true", "Toolbar should still be visible at the scrubber")
+        press(.menu, wait: 1.5)
+        guard marker.exists else { return XCTFail("Back from the scrubber exited playback") }
+        let after = state()
+        XCTAssertEqual(after["id"], id)
+        XCTAssertEqual(after["status"], "paused")
+        XCTAssertEqual(after["controls"], "false")
+        press(.menu)
+        XCTAssertTrue(marker.waitForNonExistence(timeout: 5))
+    }
+
     func testBackHidesTransportBarBeforeExiting() {
         play()
         if state()["controls"] != "true" { press(.playPause) }

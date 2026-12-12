@@ -495,7 +495,9 @@ struct PosterCard: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+        // A focused 3:4 poster extends about 20 pt below its layout frame.
+        // Reserve the space on every card so captions stay aligned as focus moves.
+        VStack(alignment: .leading, spacing: Theme.Spacing.m + Theme.Spacing.xs) {
             NavigationLink(value: SeasonRoute(seasonID: item.seasonID)) {
                 CoverImage(url: item.cover, width: 360, height: 480)
                     .overlay(alignment: .topTrailing) {
