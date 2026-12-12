@@ -52,6 +52,13 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private let overlay = PlayerOverlayView()
     /// 高能进度条 above the scrubber (shown with the transport bar), and its busiest moments as markers.
     private let heatBar = HeatBarView()
+    private var transportBarVisible = false {
+        didSet {
+            #if DEBUG
+            if !request.entries.isEmpty { updateTestMarker() }
+            #endif
+        }
+    }
     private var heatMarkers: [AVTimedMetadataGroup] = []
     /// 互动视频: the story being played (nil for ordinary videos), and whether a module ended waiting for a choice.
     /// Another module only through `playStoryModule`, so the one that ended stays the attached item's.
@@ -393,6 +400,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         let item = AVPlayerItem(asset: asset)
         item.externalMetadata = [
             Self.metadataItem(.commonIdentifierTitle, request.displayTitle as NSString),
+            Self.metadataItem(.commonIdentifierDescription, request.infoDescription as NSString),
             Self.metadataItem(.iTunesMetadataTrackSubTitle, (request.entries.count > 1 || request.isPGC ? request.title : request.ownerName) as NSString),
         ]
         return item
@@ -534,7 +542,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         let status = player.map { ["paused", "waiting", "playing"][min(2, $0.timeControlStatus.rawValue)] } ?? "none"
         let seconds = player?.currentTime().seconds ?? 0
         let position = seconds.isFinite ? Int(seconds) : 0
-        testMarker.accessibilityValue = "bvid=\(request.bvid);rate=\(player?.rate ?? 0);status=\(status);boost=\(lastBoost);pos=\(position);cid=\(request.cid);id=\(ObjectIdentifier(self).hashValue);mask=\(overlay.appliedMaskTime);dur=\(Int(playInfo?.duration ?? 0));story=\(story?.edge.edgeID ?? -1);depth=\(story?.history.count ?? 0)"
+        testMarker.accessibilityValue = "bvid=\(request.bvid);rate=\(player?.rate ?? 0);status=\(status);controls=\(transportBarVisible);boost=\(lastBoost);pos=\(position);cid=\(request.cid);id=\(ObjectIdentifier(self).hashValue);mask=\(overlay.appliedMaskTime);dur=\(Int(playInfo?.duration ?? 0));story=\(story?.edge.edgeID ?? -1);depth=\(story?.history.count ?? 0)"
     }
     #endif
 
@@ -1521,15 +1529,32 @@ extension PlayerViewController: CastControllable {
 }
 
 extension PlayerViewController: AVPlayerViewControllerDelegate {
+    func playerViewControllerShouldDismiss(_: AVPlayerViewController) -> Bool {
+        guard transportBarVisible, !tornDown, !PictureInPicture.keeps(self) else { return true }
+
+        // Back should clear the title and scrubber before it can close playback.
+        // Re-enable native controls on the next run loop so the remote can reveal them again.
+        transportBarVisible = false
+        heatBar.alpha = 0
+        showsPlaybackControls = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.tornDown else { return }
+            self.showsPlaybackControls = true
+        }
+        return false
+    }
+
     /// The heat curve comes and goes with the transport bar.
     func playerViewController(_: AVPlayerViewController, willTransitionToVisibilityOfTransportBar visible: Bool,
                               with coordinator: AVPlayerViewControllerAnimationCoordinator)
     {
+        transportBarVisible = visible
         coordinator.addCoordinatedAnimations({ [heatBar] in heatBar.alpha = visible ? 1 : 0 }, completion: nil)
     }
 
     func playerViewControllerWillStartPictureInPicture(_: AVPlayerViewController) {
         PictureInPicture.willStart(self)
+        transportBarVisible = false
         heatBar.alpha = 0
     }
 

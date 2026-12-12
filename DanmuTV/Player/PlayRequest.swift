@@ -20,6 +20,7 @@ struct PlayRequest {
     var pageIndex: Int
     /// Video or season title.
     var title: String
+    private let synopsis: String
     var ownerName: String
     var ownerMid = 0
     var cover: String
@@ -48,6 +49,7 @@ struct PlayRequest {
         }
         self.pageIndex = pageIndex
         title = detail.item.title
+        synopsis = detail.desc.trimmingCharacters(in: .whitespacesAndNewlines)
         ownerName = detail.item.ownerName
         ownerMid = detail.item.ownerMid
         cover = detail.item.cover
@@ -62,6 +64,7 @@ struct PlayRequest {
         }
         pageIndex = index
         title = season.title
+        synopsis = season.evaluate.trimmingCharacters(in: .whitespacesAndNewlines)
         ownerName = season.title
         cover = season.cover
         isChargeOnly = false
@@ -78,6 +81,11 @@ struct PlayRequest {
     var epID: Int { current.epID }
     var hasNextPage: Bool { pageIndex + 1 < entries.count }
     var displayTitle: String { entries.count > 1 || isPGC ? current.title : title }
+    var infoDescription: String {
+        guard synopsis.isEmpty || synopsis == "-" else { return synopsis }
+        return displayTitle.isEmpty ? "暂无简介" : displayTitle
+    }
+
     /// UGC parts as VideoPage, for PlaybackPolicy.
     var pages: [VideoPage] { entries.enumerated().map { VideoPage(cid: $1.cid, page: $0 + 1, part: $1.title, duration: 0) } }
 }

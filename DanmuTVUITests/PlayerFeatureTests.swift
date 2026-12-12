@@ -28,6 +28,20 @@ final class PlayerFeatureTests: RemoteTestCase {
         waitForPlaying()
     }
 
+    func testBackHidesTransportBarBeforeExiting() {
+        play()
+        if state()["controls"] != "true" { press(.playPause) }
+        let before = state()
+        XCTAssertEqual(before["controls"], "true")
+        press(.menu, wait: 1.5)
+        guard marker.exists else { return XCTFail("Back closed the video while controls were visible") }
+        XCTAssertEqual(state()["id"], before["id"])
+        XCTAssertEqual(state()["status"], before["status"])
+        XCTAssertEqual(state()["controls"], "false")
+        press(.menu)
+        XCTAssertTrue(marker.waitForNonExistence(timeout: 5))
+    }
+
     func testVideoCardPlaysThenSelectOpensDetail() {
         launch("danmutv://tab/recommend", settle: 8)
         press(.down, 2)
