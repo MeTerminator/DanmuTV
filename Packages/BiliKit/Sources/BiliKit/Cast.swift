@@ -208,7 +208,9 @@ public enum CastInterop {
 }
 
 public enum CastDiscovery {
-    public static let defaultName = "云视听小电视"
+    // Some phone clients classify the receiver by friendlyName, independently of modelName.
+    public static let defaultName = "我的小电视"
+    public static let modelName = "云视听小电视"
     public static let capability = 254
 
     public static func normalizedName(_ raw: String) -> String {
@@ -219,7 +221,7 @@ public enum CastDiscovery {
 
     private static func suffix(_ raw: String) -> String {
         var name = normalizedName(raw)
-        for prefix in [defaultName, "我的小电视"] where name.hasPrefix(prefix) {
+        for prefix in [defaultName, modelName] where name.hasPrefix(prefix) {
             name.removeFirst(prefix.count)
             break
         }
@@ -227,7 +229,9 @@ public enum CastDiscovery {
             .drop(while: { "-_ —·".contains($0) }).prefix(12))
     }
 
-    public static func displayName(device: String) -> String { defaultName + suffix(device) }
+    public static func displayName(device: String, useModelName: Bool = false) -> String {
+        (useModelName ? modelName : defaultName) + suffix(device)
+    }
 
     public static let multicastHost = "239.255.255.250"
     public static let multicastPort: UInt16 = 1900
@@ -310,27 +314,28 @@ public enum CastDiscovery {
         ])
     }
 
+    /// Use root-relative paths so clients resolving against either LOCATION or the server root agree.
     /// The device description: a MediaRenderer (with the `CastInterop` manufacturer) with the three standard services and
     /// NirvanaControl, which together make the official app send `bilibili://projection` with the video's identity.
     public static func description(uuid: String, name: String, baseURL: String = "http://127.0.0.1:9958/") -> String {
-        let suffix = suffix(name)
-        let model = defaultName
+        let friendlyName = displayName(device: name, useModelName: name.hasPrefix(modelName))
         let list = services.map { s in
             "<service><serviceType>\(s.type)</serviceType><serviceId>\(s.id)</serviceId>"
-                + "<controlURL>\(s.name)/action</controlURL><eventSubURL>\(s.name)/event</eventSubURL>"
-                + "<SCPDURL>dlna/\(s.name).xml</SCPDURL></service>"
+                + "<controlURL>/\(s.name)/action</controlURL><eventSubURL>/\(s.name)/event</eventSubURL>"
+                + "<SCPDURL>/dlna/\(s.name).xml</SCPDURL></service>"
         }.joined()
         return """
         <?xml version="1.0" encoding="utf-8"?>
         <root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0">
         <specVersion><major>1</major><minor>0</minor></specVersion>
+        <URLBase>\(xmlEscaped(baseURL))</URLBase>
         <device>
         <deviceType>\(deviceType)</deviceType>
-        <friendlyName>\(xmlEscaped(defaultName + suffix))</friendlyName>
+        <friendlyName>\(xmlEscaped(friendlyName))</friendlyName>
         <manufacturer>\(CastInterop.manufacturer)</manufacturer>
         <manufacturerURL>\(CastInterop.manufacturerURL)</manufacturerURL>
         <modelDescription>云视听小电视</modelDescription>
-        <modelName>\(model)</modelName>
+        <modelName>\(modelName)</modelName>
         <modelNumber>\(uuid.dropFirst(14).prefix(4))</modelNumber>
         <modelURL>https://app.bilibili.com/</modelURL>
         <serialNumber>\(uuid.dropFirst(2).prefix(12))</serialNumber>
@@ -352,29 +357,6 @@ public enum CastDiscovery {
         "http-get:*:video/quicktime:*", "http-get:*:application/vnd.apple.mpegurl:*", "http-get:*:application/x-mpegURL:*",
         "http-get:*:audio/mpeg:*", "http-get:*:audio/mp4:*",
     ].joined(separator: ",")
-
-    /// MyTVB's versioned discovery path advertises a compact SCPD. Legacy DLNA clients
-    /// requesting /dlna directly still get the full argument descriptions below.
-    public static func projectionServiceDescription(named name: String) -> String {
-        let actions: [String]
-        switch name {
-        case "NirvanaControl":
-            actions = ["GetAppInfo", "LoginWithCode", "PrepareForMirrorProjection", "SetDanmakuSwitch",
-                       "AppendDanmaku", "GetPlayInfo", "GetAccountInfo", "SwitchQuality"]
-        case "AVTransport":
-            actions = ["SetAVTransportURI", "Play", "Pause", "Stop", "Seek", "GetTransportInfo"]
-        case "RenderingControl":
-            actions = ["GetVolume", "SetVolume", "GetMute", "SetMute"]
-        default:
-            actions = ["GetProtocolInfo"]
-        }
-        let list = actions.map { "<action><name>\($0)</name><argumentList></argumentList></action>" }.joined()
-        return """
-        <?xml version="1.0" encoding="utf-8"?>
-        <scpd xmlns="urn:schemas-upnp-org:service-1-0"><specVersion><major>1</major><minor>0</minor></specVersion>\
-        <actionList>\(list)</actionList><serviceStateTable></serviceStateTable></scpd>
-        """
-    }
 
     /// Service descriptions with argument lists (NirvanaControl's is what marks a Bilibili receiver).
     public static func serviceDescription(named name: String) -> String? {

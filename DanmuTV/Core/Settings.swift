@@ -77,6 +77,7 @@ final class AppSettings {
     var autoPlayRelated: Bool { didSet { defaults.set(autoPlayRelated, forKey: "autoPlayRelated") } }
     /// 投屏: show up in the official app's cast list while DanmuTV is open.
     var castName: String { didSet { defaults.set(castName, forKey: "castName") } }
+    var castUseModelName: Bool { didSet { defaults.set(castUseModelName, forKey: "castUseModelName") } }
     var castEnabled: Bool { didSet { defaults.set(castEnabled, forKey: "castEnabled") } }
     /// 番剧自动跳过片头片尾.
     var autoSkipOPED: Bool { didSet { defaults.set(autoSkipOPED, forKey: "autoSkipOPED") } }
@@ -202,6 +203,7 @@ final class AppSettings {
         autoPlayNext = defaults.bool(forKey: "autoPlayNext")
         autoPlayRelated = defaults.bool(forKey: "autoPlayRelated")
         castName = defaults.string(forKey: "castName") ?? ""
+        castUseModelName = defaults.bool(forKey: "castUseModelName")
         castEnabled = defaults.bool(forKey: "castEnabled")
         resumePlayback = defaults.bool(forKey: "resumePlayback")
         autoSkipOPED = defaults.bool(forKey: "autoSkipOPED")

@@ -55,7 +55,7 @@ Native tvOS experience · 4K / HDR / Dolby Vision · smooth danmaku · cast from
 
 **Live**: HLS via AVPlayer and FLV via VLC, live danmaku and Super Chat.
 
-**Cast from your phone**: enable casting in Settings, tap Cast in the official Bilibili app and choose “云视听小电视”. Danmu TV receives the video's
+**Cast from your phone**: enable casting in Settings, tap Cast in the official Bilibili app and choose “我的小电视”. Danmu TV receives the video's
 identity (not just a stream URL), so danmaku, history and quality come from Danmu TV's own player; pause, seek, speed
 and stop on the phone are followed. Supports the current UPnP + NirvanaControl flow and the older NVA protocol; plain
 media URLs from other DLNA apps play too.
@@ -167,7 +167,7 @@ Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - To interoperate with the official phone app's casting, Danmu TV's UPnP replies on the local network use protocol
   identifiers of the official TV app (package name, manufacturer), and some endpoints require the publicly circulated
   signing parameters of official clients. These are for compatibility only and imply no affiliation; Danmu TV
-  advertises itself as "云视听小电视" by default, with an optional custom suffix.
+  advertises itself as "我的小电视" by default, with an optional custom suffix.
 - If you are a rights holder and believe this project infringes your rights, please email
   [ChaosStudio599@gmail.com](mailto:ChaosStudio599@gmail.com) and we will respond promptly.
 

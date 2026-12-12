@@ -35,7 +35,7 @@ final class CastTests: RemoteTestCase {
     }
 
     private func connect() {
-        launch(settle: 6, arguments: ["-castEnabled", "YES"])
+        launch(settle: 6, arguments: ["-castEnabled", "YES", "-castUseModelName", "NO"])
         phone = FakePhone()
         XCTAssertTrue(phone.setup(), "SETUP /projection should be accepted")
     }
@@ -49,7 +49,7 @@ final class CastTests: RemoteTestCase {
         phone.command("GetTvInfo")
         XCTAssertTrue(phone.waitFor(timeout: 3) { frame in
             frame.kind == 0xC0 && frame.sequence == 1 &&
-                (frame.json?["deviceName"] as? String)?.hasPrefix("云视听小电视") == true &&
+                (frame.json?["deviceName"] as? String)?.hasPrefix("我的小电视") == true &&
                 (frame.json?["deviceId"] as? String)?.hasPrefix("XY") == true &&
                 frame.json?["capability"] as? Int == 254
         })
@@ -173,10 +173,18 @@ final class CastSOAPTests: RemoteTestCase {
     }
 
     func testOfficialAppCastOverSOAP() {
-        launch(settle: 6, arguments: ["-castEnabled", "YES"])
-        let description = HTTP.request("GET", "/description.xml")
+        launch(settle: 6, arguments: ["-castEnabled", "YES", "-castUseModelName", "NO"])
+        let description = HTTP.request("GET", "/desc/42/description.xml")
+        XCTAssertTrue(description.contains("<friendlyName>我的小电视"))
+        XCTAssertTrue(description.contains("<modelName>云视听小电视</modelName>"))
+        XCTAssertTrue(description.contains("<SCPDURL>/dlna/NirvanaControl.xml</SCPDURL>"))
         XCTAssertTrue(description.contains("NirvanaControl:3") && description.contains("RenderingControl:1"), "device description")
-        XCTAssertTrue(HTTP.request("GET", "/dlna/NirvanaControl.xml").contains("<name>GetPlayInfo</name>"))
+        for path in ["/dlna/NirvanaControl.xml", "/desc/42/dlna/NirvanaControl.xml"] {
+            let service = HTTP.request("GET", path)
+            XCTAssertTrue(service.contains("<name>GetPlayInfo</name>"), path)
+            XCTAssertTrue(service.contains("<name>PackageName</name><direction>out</direction>"), path)
+            XCTAssertTrue(service.contains("<stateVariable "), path)
+        }
         XCTAssertTrue(soap("NirvanaControl", "GetAppInfo").contains("<PackageName>com.xiaodianshi.tv.yst</PackageName>"))
 
         XCTAssertTrue(soap("AVTransport", "SetAVTransportURI", Self.officialSetURI).contains("SetAVTransportURIResponse"))

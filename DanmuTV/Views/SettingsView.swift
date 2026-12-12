@@ -41,16 +41,31 @@ struct SettingsView: View {
             Section {
                 Toggle("允许手机投屏", isOn: $settings.castEnabled)
                     .onChange(of: settings.castEnabled) { CastReceiver.shared.settingChanged() }
-                TextField("投屏设备名（默认云视听小电视）", text: $castName)
+                Picker("投屏名称前缀", selection: $settings.castUseModelName) {
+                    Text(CastDiscovery.defaultName).tag(false)
+                    Text(CastDiscovery.modelName).tag(true)
+                }
+                .onChange(of: settings.castUseModelName) { CastReceiver.shared.refreshDiscovery() }
+                TextField("投屏名称后缀（选填）", text: $castName)
                     .onSubmit {
                         castName = CastDiscovery.normalizedName(castName)
                         guard settings.castName != castName else { return }
                         settings.castName = castName
-                        CastReceiver.shared.nameChanged()
+                        CastReceiver.shared.refreshDiscovery()
                     }
+                if settings.castEnabled {
+                    Button("重新广播投屏设备") { CastReceiver.shared.refreshDiscovery() }
+                }
             } header: {
                 Text("投屏")
             } footer: {
+                if settings.castEnabled {
+                    if settings.castUseModelName {
+                        Text("如果设备出现在低清晰度分组，请切回「我的小电视」。")
+                    }
+                    let status = CastReceiver.shared.discoveryStatus
+                    Text("本次广播以来，局域网搜索 \(status.searches) 次，设备描述请求 \(status.descriptions) 次。")
+                }
                 Text("在哔哩哔哩手机 App 的播放页点「投屏」，选择「\(CastReceiver.shared.deviceName)」。Danmu TV 需要开着（在前台），手机和 Apple TV 需在同一网络。")
             }
 

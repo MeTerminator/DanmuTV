@@ -2,6 +2,7 @@ import AVKit
 import BiliKit
 import Darwin
 import Network
+import Observation
 import UIKit
 
 /// What the phone can do to the video player it cast to.
@@ -18,6 +19,18 @@ protocol CastControllable: AVPlayerViewController {
     func castStatus() -> CastStatus
 }
 
+/// Counts are scoped to the current announcement, and include other UPnP clients on the LAN.
+@MainActor @Observable
+final class CastDiscoveryStatus {
+    var searches = 0
+    var descriptions = 0
+
+    func reset() {
+        searches = 0
+        descriptions = 0
+    }
+}
+
 /// 投屏: makes this Apple TV show up in the official Bilibili app's cast list (as a 云视听小电视) and plays what
 /// the phone sends. Runs while the app is in the foreground: SSDP on UDP 1900, descriptions and the NVA control
 /// connection on TCP 9958.
@@ -28,6 +41,7 @@ final class CastReceiver {
     /// The video player on screen, if any (set by the player itself).
     weak var player: CastControllable?
 
+    let discoveryStatus = CastDiscoveryStatus()
     private var listener: NWListener?
     private var ssdp: SSDPResponder?
     /// Every open connection (description fetches too); `sessions` are the ones that set up casting.
@@ -45,11 +59,14 @@ final class CastReceiver {
     }()
 
     /// The name in the phone's cast list.
-    var deviceName: String { CastDiscovery.displayName(device: AppSettings.shared.castName) }
+    var deviceName: String {
+        let settings = AppSettings.shared
+        return CastDiscovery.displayName(device: settings.castName, useModelName: settings.castUseModelName)
+    }
 
     private var lastPlay: (content: CastRequest.Content, time: TimeInterval)?
 
-    func nameChanged() {
+    func refreshDiscovery() {
         guard ssdp != nil else { return }
         ssdp?.stop()
         startDiscovery()
@@ -60,7 +77,11 @@ final class CastReceiver {
         let bootID = max(1, (defaults.integer(forKey: "cast.bootID") &+ 1) & 0x7FFF_FFFF)
         defaults.set(bootID, forKey: "cast.bootID")
         let responder = SSDPResponder(uuid: deviceID, bootID: bootID)
-        responder.start()
+        discoveryStatus.reset()
+        responder.start { [weak self, weak responder] in
+            guard let self, let responder, self.ssdp === responder else { return }
+            self.discoveryStatus.searches += 1
+        }
         ssdp = responder
     }
 
@@ -125,6 +146,7 @@ final class CastReceiver {
         retryTask?.cancel()
         ssdp?.stop()
         ssdp = nil
+        discoveryStatus.reset()
         listener?.cancel()
         listener = nil
         connections.values.forEach { $0.close() }
@@ -537,14 +559,16 @@ private final class CastSession {
             http(200, xml: "")
         case ("GET", _) where path.contains("/dlna/") && path.hasSuffix(".xml"):
             let service = String((path.split(separator: "/").last ?? "").dropLast(4))
-            if path.hasPrefix("/desc/") {
-                http(200, xml: CastDiscovery.projectionServiceDescription(named: service))
-            } else if let xml = CastDiscovery.serviceDescription(named: service) {
+            // Also serve cached /desc/<boot>/dlna/ URLs with the complete argument and state tables.
+            if let xml = CastDiscovery.serviceDescription(named: service) {
                 http(200, xml: xml)
             } else {
                 notFound()
             }
         case ("GET", _):
+            if path.hasSuffix("/description.xml") {
+                CastReceiver.shared.discoveryStatus.descriptions += 1
+            }
             var base = "http://127.0.0.1:\(NVA.port)/"
             if case let .hostPort(host, port) = connection.currentPath?.localEndpoint {
                 base = "http://\(host):\(port)/"
@@ -609,14 +633,14 @@ private final class SSDPResponder: @unchecked Sendable {
         Self.generationLock.unlock()
     }
 
-    func start() {
+    func start(onSearch: @escaping @MainActor @Sendable () -> Void) {
         lock.lock()
         running = true
         lock.unlock()
         let thread = Thread { [self] in
             var delay = 0.3
             while isRunning {
-                run()
+                run(onSearch: onSearch)
                 guard isRunning else { return }
                 Thread.sleep(forTimeInterval: delay)
                 delay = min(5, delay * 2)
@@ -645,7 +669,7 @@ private final class SSDPResponder: @unchecked Sendable {
         var text: String
     }
 
-    private func run() {
+    private func run(onSearch: @escaping @MainActor @Sendable () -> Void) {
         fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return }
         defer { Darwin.close(fd) }
@@ -702,6 +726,7 @@ private final class SSDPResponder: @unchecked Sendable {
             guard !targets.isEmpty,
                   let interface = interfaces.first(where: { $0.address.s_addr & $0.mask.s_addr == from.sin_addr.s_addr & $0.mask.s_addr }) ?? interfaces.first
             else { continue }
+            DispatchQueue.main.async(execute: onSearch)
             for target in targets {
                 let text = CastDiscovery.searchResponse(target: target, uuid: uuid, location: location(interface), bootID: bootID)
                 send(text, to: from)

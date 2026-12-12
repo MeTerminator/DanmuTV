@@ -97,6 +97,7 @@ final class CastTests: XCTestCase {
 
     func testSearchAnswers() {
         let search = { (st: String) in "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: \(st)\r\n\r\n" }
+        XCTAssertEqual(CastDiscovery.answers(toSearch: search("upnp:rootdevice")), ["upnp:rootdevice"])
         XCTAssertEqual(CastDiscovery.answers(toSearch: search("ssdp:all")), CastDiscovery.targets)
         XCTAssertEqual(CastDiscovery.answers(toSearch: search(CastDiscovery.nirvanaService)), [CastDiscovery.nirvanaService])
         XCTAssertEqual(CastDiscovery.answers(toSearch: search("urn:schemas-upnp-org:device:MediaServer:1")), [])
@@ -109,7 +110,7 @@ final class CastTests: XCTestCase {
         let search = "M-SEARCH * HTTP/1.1\r\nST: uuid:abc\r\n\r\n"
         XCTAssertEqual(CastDiscovery.answers(toSearch: search, uuid: "abc"), ["uuid:abc"])
         XCTAssertTrue(CastDiscovery.answers(toSearch: search, uuid: "other").isEmpty)
-        XCTAssertEqual(CastDiscovery.displayName(device: "我的小电视-客厅"), "云视听小电视客厅")
+        XCTAssertEqual(CastDiscovery.displayName(device: "我的小电视-客厅"), "我的小电视客厅")
     }
 
     func testSearchResponse() {
@@ -123,10 +124,10 @@ final class CastTests: XCTestCase {
 
     func testDescriptionListsTheServicesTheAppNeeds() throws {
         let xml = CastDiscovery.description(uuid: "abc", name: CastDiscovery.displayName(device: "<Living>"))
-        for field in ["<manufacturer>Bilibili Inc.</manufacturer>", "<UDN>uuid:abc</UDN>", "<friendlyName>云视听小电视&lt;Living&gt;</friendlyName>",
+        for field in ["<manufacturer>Bilibili Inc.</manufacturer>", "<UDN>uuid:abc</UDN>", "<friendlyName>我的小电视&lt;Living&gt;</friendlyName>",
                       "<modelName>云视听小电视</modelName>", "<X_brandName>DanmuTV</X_brandName>",
                       CastDiscovery.nirvanaService, CastDiscovery.renderingService, CastDiscovery.connectionService,
-                      "<controlURL>AVTransport/action</controlURL>", "<SCPDURL>dlna/NirvanaControl.xml</SCPDURL>"]
+                      "<controlURL>/AVTransport/action</controlURL>", "<SCPDURL>/dlna/NirvanaControl.xml</SCPDURL>"]
         {
             XCTAssertTrue(xml.contains(field), field)
         }
@@ -135,21 +136,36 @@ final class CastTests: XCTestCase {
         for name in ["AVTransport", "RenderingControl", "ConnectionManager", "NirvanaControl"] {
             let scpd = try XCTUnwrap(CastDiscovery.serviceDescription(named: name))
             XCTAssertNotNil(try XMLDocument(xmlString: scpd), name)
-            XCTAssertNotNil(try XMLDocument(xmlString: CastDiscovery.projectionServiceDescription(named: name)), name)
+            XCTAssertTrue(scpd.contains("<stateVariable "), name)
+            XCTAssertTrue(xml.contains("<SCPDURL>/dlna/\(name).xml</SCPDURL>"))
+            XCTAssertTrue(xml.contains("<controlURL>/\(name)/action</controlURL>"))
+            XCTAssertTrue(xml.contains("<eventSubURL>/\(name)/event</eventSubURL>"))
         }
         #endif
         XCTAssertTrue(CastDiscovery.serviceDescription(named: "NirvanaControl")!.contains("<name>PackageName</name><direction>out</direction>"))
         XCTAssertNil(CastDiscovery.serviceDescription(named: "Nope"))
     }
 
+    func testCastPrefixChangesOnlyFriendlyName() {
+        let name = CastDiscovery.displayName(device: "我的小电视-客厅", useModelName: true)
+        XCTAssertEqual(name, "云视听小电视客厅")
+        let xml = CastDiscovery.description(uuid: "abc", name: name)
+        XCTAssertTrue(xml.contains("<friendlyName>云视听小电视客厅</friendlyName>"))
+        let restored = CastDiscovery.displayName(device: name)
+        XCTAssertEqual(restored, "我的小电视客厅")
+        XCTAssertEqual(CastDiscovery.description(uuid: "abc", name: restored),
+                       xml.replacingOccurrences(of: name, with: restored))
+    }
+
     func testDeviceID() {
         let id = CastDiscovery.makeDeviceID()
         XCTAssertTrue(CastDiscovery.validDeviceID(id))
         XCTAssertFalse(CastDiscovery.validDeviceID(UUID().uuidString))
-        XCTAssertEqual(CastDiscovery.displayName(device: " 云视听小电视--客厅 "), "云视听小电视客厅")
-        let xml = CastDiscovery.description(uuid: id, name: "")
+        XCTAssertEqual(CastDiscovery.displayName(device: " 云视听小电视--客厅 "), "我的小电视客厅")
+        let xml = CastDiscovery.description(uuid: id, name: "", baseURL: "http://10.0.0.2:9958/")
+        XCTAssertTrue(xml.contains("<URLBase>http://10.0.0.2:9958/</URLBase>"))
         XCTAssertTrue(xml.contains("<modelName>云视听小电视</modelName>"))
-        XCTAssertTrue(xml.contains("<friendlyName>云视听小电视</friendlyName>"))
+        XCTAssertTrue(xml.contains("<friendlyName>我的小电视</friendlyName>"))
         XCTAssertTrue(xml.contains("<capability>254</capability>"))
     }
 
