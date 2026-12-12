@@ -39,8 +39,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab: Tab = .recommend
     @State private var backgroundedAt: Date?
-    @State private var recommendPath = NavigationPath()
-    @State private var bangumiPath = NavigationPath()
+    @State private var paths: [Tab: NavigationPath] = [:]
     /// Bumped when the already-selected tab is chosen again; that tab's grid refreshes.
     @State private var reselectCounts: [Tab: Int] = [:]
 
@@ -50,35 +49,35 @@ struct RootView: View {
         // A background (not a ZStack sibling): its image swaps must never re-lay out the tabs' scroll views.
         Group {
             TabView(selection: tabSelection) {
-                BrowseStack(path: $recommendPath) { RecommendView() }
+                BrowseStack(path: path(for: .recommend)) { RecommendView() }
                     .environment(\.tabReselectCount, reselectCounts[.recommend, default: 0])
                     .tabItem { Text("推荐") }
                     .tag(Tab.recommend)
-                BrowseStack { PopularView() }
+                BrowseStack(path: path(for: .popular)) { PopularView() }
                     .environment(\.tabReselectCount, reselectCounts[.popular, default: 0])
                     .tabItem { Text("热门") }
                     .tag(Tab.popular)
-                BrowseStack { RankingView() }
+                BrowseStack(path: path(for: .ranking)) { RankingView() }
                     .environment(\.tabReselectCount, reselectCounts[.ranking, default: 0])
                     .tabItem { Text("排行榜") }
                     .tag(Tab.ranking)
                 if !settings.hideDynamicTab {
-                    BrowseStack { DynamicView() }
+                    BrowseStack(path: path(for: .dynamic)) { DynamicView() }
                         .environment(\.tabReselectCount, reselectCounts[.dynamic, default: 0])
                         .tabItem { Text("动态") }
                         .tag(Tab.dynamic)
                 }
-                BrowseStack { LiveView() }
+                BrowseStack(path: path(for: .live)) { LiveView() }
                     .environment(\.tabReselectCount, reselectCounts[.live, default: 0])
                     .tabItem { Text("直播") }
                     .tag(Tab.live)
-                BrowseStack(path: $bangumiPath) { BangumiView() }
+                BrowseStack(path: path(for: .bangumi)) { BangumiView() }
                     .tabItem { Text("番剧") }
                     .tag(Tab.bangumi)
-                BrowseStack { SearchView() }
+                BrowseStack(path: path(for: .search)) { SearchView() }
                     .tabItem { Label("搜索", systemImage: "magnifyingglass") }
                     .tag(Tab.search)
-                BrowseStack { MeView() }
+                BrowseStack(path: path(for: .me)) { MeView() }
                     .tabItem { Text("我的") }
                     .tag(Tab.me)
             }
@@ -144,12 +143,25 @@ struct RootView: View {
         .onOpenURL(perform: handleDeepLink)
     }
 
+    private func path(for tab: Tab) -> Binding<NavigationPath> {
+        Binding(
+            get: { paths[tab, default: NavigationPath()] },
+            set: { paths[tab] = $0 }
+        )
+    }
+
     private var tabSelection: Binding<Tab> {
         Binding(
             get: { tab },
             set: { newTab in
-                if newTab == tab { reselectCounts[newTab, default: 0] += 1 }
-                tab = newTab
+                // Moving focus between tabs preserves each stack. Confirming the focused tab returns to its root.
+                if newTab != tab {
+                    tab = newTab
+                } else if paths[newTab]?.isEmpty == false {
+                    paths[newTab] = NavigationPath()
+                } else {
+                    reselectCounts[newTab, default: 0] += 1
+                }
             }
         )
     }
@@ -172,7 +184,7 @@ struct RootView: View {
         case "season":
             tab = .bangumi
             guard let id = Int(arg) else { return }
-            bangumiPath.append(SeasonRoute(seasonID: id))
+            paths[.bangumi, default: NavigationPath()].append(SeasonRoute(seasonID: id))
             // `?play=N` also starts episode N (1-based).
             if let n = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "play" })?.value.flatMap(Int.init) {
                 Task {
@@ -193,13 +205,13 @@ struct RootView: View {
             return
         case "user":
             tab = .recommend
-            if let mid = Int(arg) { recommendPath.append(UserRoute(mid: mid, name: "")) }
+            if let mid = Int(arg) { paths[.recommend, default: NavigationPath()].append(UserRoute(mid: mid, name: "")) }
             return
         #if DEBUG
         case "comments":
             // danmutv://comments/<aid>: the full comment list (device checks without a remote).
             tab = .recommend
-            if let aid = Int(arg) { recommendPath.append(CommentsRoute(aid: aid, title: "")) }
+            if let aid = Int(arg) { paths[.recommend, default: NavigationPath()].append(CommentsRoute(aid: aid, title: "")) }
             return
         #endif
         default:
@@ -211,7 +223,7 @@ struct RootView: View {
             // e.g. Top Shelf while a player is open: close it first so the page isn't hidden behind it.
             PlayerLauncher.dismissPlayers {
                 tab = .recommend
-                recommendPath.append(VideoItem(bvid: bvid))
+                paths[.recommend, default: NavigationPath()].append(VideoItem(bvid: bvid))
             }
         case "play":
             let explicitPage = URLComponents(url: url, resolvingAgainstBaseURL: false)?
@@ -234,13 +246,11 @@ struct RootView: View {
 
 /// Per-tab navigation stack with the shared destinations.
 struct BrowseStack<Content: View>: View {
-    var path: Binding<NavigationPath>?
+    @Binding var path: NavigationPath
     @ViewBuilder let content: () -> Content
-    @State private var localPath = NavigationPath()
 
     var body: some View {
-        let path = path ?? $localPath
-        NavigationStack(path: path) {
+        NavigationStack(path: $path) {
             content()
                 .navigationDestination(for: VideoItem.self) { VideoDetailView(item: $0) }
                 .navigationDestination(for: SeasonRoute.self) { SeasonDetailView(route: $0) }
@@ -252,7 +262,7 @@ struct BrowseStack<Content: View>: View {
                 .navigationDestination(for: CommentThreadRoute.self) { CommentThreadPage(route: $0) }
         }
         // On the stack, so pushed pages (detail, UP 主…) can push too.
-        .environment(\.pushRoute, PushRouteAction { route in path.wrappedValue.append(route) })
+        .environment(\.pushRoute, PushRouteAction { route in path.append(route) })
     }
 }
 

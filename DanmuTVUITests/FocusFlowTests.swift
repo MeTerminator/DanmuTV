@@ -36,6 +36,15 @@ final class FocusFlowTests: RemoteTestCase {
         shot("flow-home")
     }
 
+    func testSelectTabReturnsToRoot() {
+        launch("danmutv://user/1027737427", settle: 8)
+        XCTAssertEqual(focusedLabel, "推荐")
+        XCTAssertFalse(app.staticTexts["更多推荐"].isHittable)
+        press(.select, wait: 3)
+        XCTAssertTrue(app.staticTexts["更多推荐"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["详情"].isHittable)
+    }
+
     func testHomePlayDoublePressOpensOnePlayer() {
         launch("danmutv://tab/recommend", settle: 8)
         press(.down)

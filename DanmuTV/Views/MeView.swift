@@ -9,6 +9,7 @@ enum LibraryRoute: Hashable {
 struct MeView: View {
     @Environment(AccountStore.self) private var accounts
     @State private var pendingRemoval: Account?
+    private enum HeaderRoute: Hashable { case local, settings }
     private enum HeaderFocus: Hashable { case login, local, settings }
     @FocusState private var headerFocus: HeaderFocus?
     /// Set while 本地播放 / 设置 is pushed, so returning keeps focus where it was.
@@ -30,6 +31,12 @@ struct MeView: View {
                             presenting: pendingRemoval)
         { account in
             Button("移除 \(account.name)", role: .destructive) { accounts.remove(account.mid) }
+        }
+        .navigationDestination(for: HeaderRoute.self) { route in
+            switch route {
+            case .local: LocalSourcesView().onAppear { openedPage = true }
+            case .settings: SettingsView().onAppear { openedPage = true }
+            }
         }
         .defaultFocus($headerFocus, .login)
         .onChange(of: headerFocus) { before, now in
@@ -99,16 +106,12 @@ struct MeView: View {
                         }
                         .buttonStyle(.borderless)
                     }
-                    NavigationLink {
-                        LocalSourcesView().onAppear { openedPage = true }
-                    } label: {
+                    NavigationLink(value: HeaderRoute.local) {
                         IconTile(title: "本地播放", systemImage: "externaldrive.connected.to.line.below")
                     }
                     .buttonStyle(.borderless)
                     .focused($headerFocus, equals: .local)
-                    NavigationLink {
-                        SettingsView().onAppear { openedPage = true }
-                    } label: {
+                    NavigationLink(value: HeaderRoute.settings) {
                         IconTile(title: "设置", systemImage: "gearshape")
                     }
                     .buttonStyle(.borderless)
@@ -151,7 +154,7 @@ private struct LibraryShelves: View {
             // Continue watching = unfinished items only; the full history is one press away.
             let unfinished = history.filter { $0.progress >= 0 && ($0.item.duration == 0 || $0.progress < $0.item.duration - 10) }
             if !unfinished.isEmpty {
-                Shelf(title: "继续观看") {
+                Shelf(title: "历史记录") {
                     ForEach(unfinished.prefix(15)) { HistoryCard(entry: $0).frame(width: Theme.videoCardWidth) }
                     SeeAllCard(value: LibraryRoute.history, title: "全部历史")
                 }

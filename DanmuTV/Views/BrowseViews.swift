@@ -177,6 +177,7 @@ private final class DynamicUsers {
 }
 
 private struct DynamicBrowser: View {
+    @Environment(\.pushRoute) private var pushRoute
     @State private var users: DynamicUsers
     @State private var selected: UserItem?
 
@@ -190,11 +191,16 @@ private struct DynamicBrowser: View {
                 LazyVStack(spacing: 16) {
                     row(nil)
                     ForEach(users.items) { user in
-                        row(user).onAppear {
-                            if users.items.last?.mid == user.mid, !users.failed {
-                                Task { await users.loadMore() }
+                        row(user)
+                            .highPriorityGesture(LongPressGesture().onEnded { _ in
+                                pushRoute?(UserRoute(mid: user.mid, name: user.name))
+                            })
+                            .accessibilityHint("长按确认键进入 UP 主页")
+                            .onAppear {
+                                if users.items.last?.mid == user.mid, !users.failed {
+                                    Task { await users.loadMore() }
+                                }
                             }
-                        }
                     }
                     if users.failed {
                         Button("重试加载关注列表") { Task { await users.loadMore() } }
@@ -276,8 +282,20 @@ private struct DynamicFeed: View {
             try await cursor.fetch(page: page, host: user?.mid, users: users)
         }, header: {
             VStack(alignment: .leading, spacing: 0) {
-                PageTitle(title: user?.name ?? "全部动态", subtitle: user == nil ? "关注的 UP 主的视频" : "视频动态")
-                if user == nil { FollowingLiveShelf() }
+                if let user {
+                    HStack {
+                        PageTitle(title: user.name, subtitle: "视频动态")
+                            .lineLimit(1)
+                        NavigationLink(value: UserRoute(mid: user.mid, name: user.name)) {
+                            Label("进入 UP 主页", systemImage: "person.crop.circle")
+                        }
+                        .fixedSize()
+                        .padding(.trailing, Theme.pagePadding)
+                    }
+                } else {
+                    PageTitle(title: "全部动态", subtitle: "关注的 UP 主的视频")
+                    FollowingLiveShelf()
+                }
             }
         }) { VideoCard(item: $0) }
     }
