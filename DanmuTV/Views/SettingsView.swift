@@ -89,13 +89,12 @@ struct SettingsView: View {
                 Picker("最高画质", selection: $settings.maxQuality) {
                     ForEach(Self.qualityCaps, id: \.id) { Text($0.name).tag($0.id) }
                 }
-                Toggle("仅加载最高分辨率", isOn: $settings.onlyHighestQuality)
                 Toggle("过滤 60 帧以上的视频", isOn: $settings.filterHighFramerate)
 
             } header: {
                 Text("画质")
             } footer: {
-                Text("默认按网络带宽自动切换清晰度。不支持所选编码的视频会自动回退到 AVC。出现丢帧或音画不同步时可开启「过滤 60 帧以上的视频」；频繁卡顿可尝试切换 CDN 策略。")
+                Text("自动模式优先播放允许范围内的最高画质，播放失败时逐级降低。播放器会记住手动选择的画质和音轨，选回「自动」可清除对应偏好。")
             }
 
             Section {
@@ -239,7 +238,7 @@ struct SettingsView: View {
             Section {
                 LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-")
                 LabeledContent("许可证", value: "GPL-3.0")
-                LabeledContent("源代码", value: "github.com/CurryFishBalls9527/DanmuTV")
+                LabeledContent("源代码", value: "github.com/MeTerminator/DanmuTV")
                 NavigationLink("开源许可与致谢") { LicensesView() }
             } header: {
                 Text("关于")
@@ -434,7 +433,7 @@ struct AppIconPicker: View {
 /// 开源许可与致谢: what DanmuTV links and builds on (THIRD_PARTY_NOTICES.md in the repository has the full text).
 private struct LicensesView: View {
     private let items: [(name: String, license: String, note: String)] = [
-        ("Danmu TV", "GPL-3.0", "github.com/CurryFishBalls9527/DanmuTV。非官方客户端，与哔哩哔哩没有任何关联；视频、弹幕、评论等内容版权归哔哩哔哩及其创作者所有。"),
+        ("Danmu TV", "GPL-3.0", "github.com/MeTerminator/DanmuTV，基于 github.com/CurryFishBalls9527/DanmuTV。非官方客户端，与哔哩哔哩没有任何关联；视频、弹幕、评论等内容版权归哔哩哔哩及其创作者所有。"),
         ("VLCKit", "LGPL-2.1", "code.videolan.org/videolan/VLCKit — FLV 直播与本地文件播放（含 GPL-2.0-or-later 的 libVLC 模块）。"),
         ("AMSMB2 / libsmb2", "LGPL-2.1", "github.com/amosavian/AMSMB2 — SMB 共享浏览与播放。"),
         ("BilibiliSponsorBlock", "社区数据", "github.com/hanydd/BilibiliSponsorBlock — 开启「片段跳过」时查询的片段数据。"),

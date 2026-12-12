@@ -61,7 +61,45 @@ final class HDRSelectionTests: XCTestCase {
         XCTAssertEqual(StreamSelector.select(info(videos: all), StreamPreferences(allowHDR: true, allowDolbyVision: false, manualQuality: 125))?
             .videos.map(\.id), [125])
         XCTAssertEqual(StreamSelector.select(info(videos: all), StreamPreferences(onlyHighest: true, allowHDR: true, allowDolbyVision: true))?
-            .videos.map(\.id), [126, 120], "only-highest keeps the SDR fallback under HDR")
+            .videos.map(\.id), [126], "only-highest must not let AVPlayer silently switch down")
+    }
+
+    func testAutomaticQualityDescendsAcrossCodecsAndHDRFormats() throws {
+        let streams = info(videos: all + [v(127, "av01.0.16M.10", codecID: 13, height: 4320)])
+        var prefs = StreamPreferences(preferredCodec: 7, supportedCodecs: [7, 12, 13], onlyHighest: true,
+                                      allowHDR: true, allowDolbyVision: true)
+        XCTAssertEqual(StreamSelector.qualityIDs(streams, prefs), [127, 126, 125, 120, 80])
+        for id in [127, 126, 125, 120, 80] {
+            let selected = try XCTUnwrap(StreamSelector.select(streams, prefs))
+            XCTAssertEqual(selected.videos.map(\.id), [id])
+            if id == 80 { XCTAssertEqual(selected.videos.first?.codecID, 7) }
+            prefs.belowQuality = id
+        }
+        XCTAssertNil(StreamSelector.select(streams, prefs))
+    }
+
+    func testUnavailablePreferenceUsesHighestAllowedTier() {
+        let prefs = StreamPreferences(maxQuality: 120, onlyHighest: true, filterHighFramerate: true,
+                                      manualQuality: 64, manualAudio: .lossless)
+        var streams = info(videos: all + [v(32, "avc1.64001F", codecID: 7)])
+        for i in streams.videos.indices where streams.videos[i].id != 120 { streams.videos[i].frameRate = 30 }
+        let selected = StreamSelector.select(streams, prefs)
+        XCTAssertEqual(selected?.videos.map(\.id), [80])
+        XCTAssertEqual(selected?.audioFormat, .aac)
+    }
+
+    func testRememberedChoicesSurviveTemporaryFailure() {
+        let streams = info(videos: all, flac: a(30251, "fLaC"))
+        var prefs = StreamPreferences(onlyHighest: true, allowHDR: true, allowDolbyVision: true,
+                                      preferLosslessAudio: true, manualQuality: 125, manualAudio: .lossless)
+        prefs.belowQuality = 125
+        prefs.failedAudioFormats = [.lossless]
+        XCTAssertEqual(StreamSelector.select(streams, prefs)?.videos.first?.id, 120)
+        XCTAssertEqual(StreamSelector.select(streams, prefs)?.audioFormat, .aac)
+        prefs.belowQuality = nil
+        prefs.failedAudioFormats = []
+        XCTAssertEqual(StreamSelector.select(streams, prefs)?.videos.first?.id, 125)
+        XCTAssertEqual(StreamSelector.select(streams, prefs)?.audioFormat, .lossless)
     }
 
     func testManualDolbyVisionCanSwitchFromAVC() {
@@ -261,6 +299,24 @@ final class MP4InitTests: XCTestCase {
         XCTAssertEqual(hls.codecs, "dvh1.05.06")
         XCTAssertNil(hls.supplemental)
         XCTAssertEqual(hls.range, "PQ")
+    }
+
+    func testTrueColorMasterUsesHEVCEntryAndPreservesRangeWithoutColr() async {
+        let data = initSegment(entry: "hvc1", children: [hvcC(level: 153)])
+        let selected = StreamSelection(videos: [v(125, "hev1.2.4.L153.90")], audio: a(30280, "mp4a.40.2"))
+        let session = HLSSession(selection: selected, preferOfficialCDN: false) { _, _ in data }
+        await session.prepare()
+        let master = session.masterPlaylist(scheme: "bilihls")
+        XCTAssertTrue(master.contains("VIDEO-RANGE=PQ"))
+        XCTAssertTrue(master.contains("hvc1.2.4.L153.90"))
+    }
+
+    func testTrueColorHLGOverridesPQFallback() throws {
+        let data = initSegment(entry: "hvc1", children: [hvcC(level: 150), colr(transfer: 18)])
+        let info = try XCTUnwrap(MP4Init.parse(data))
+        let attributes = info.hls(fallbackCodecs: "hev1.1.6.L120.90", fallbackRange: "PQ")
+        XCTAssertEqual(attributes.range, "HLG")
+        XCTAssertEqual(attributes.codecs, "hvc1.2.4.L150.b0")
     }
 
     func testHDR10AndHLGFromColr() throws {

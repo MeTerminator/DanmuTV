@@ -13,9 +13,9 @@ typealias PlayerPhase = PlaybackPhase<PlaybackTarget>
 struct PlaybackFallbacks {
     /// A decode failure on HEVC/AV1: retry with AVC.
     var forceAVC = false
-    /// An HDR/DV variant failed: retry in SDR.
-    var hdrFailed = false
+    /// Never retry a failed quality or a higher one during automatic recovery.
+    var belowQuality: Int?
+    var refreshedURLs = false
     /// Audio formats that failed for this page.
     var failedAudioFormats: Set<StreamAudioFormat> = []
-    var recoveryAttempts = 0
 }

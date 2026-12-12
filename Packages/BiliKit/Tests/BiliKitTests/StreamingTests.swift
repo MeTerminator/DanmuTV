@@ -290,6 +290,19 @@ final class PlaybackPolicyTests: XCTestCase {
 }
 
 final class IFrameStreamTests: XCTestCase {
+    func testTrueColorDoesNotAdvertiseLowResolutionTrickPlay() throws {
+        let hdr = stream(125, 12)
+        let preview = stream(16, 7)
+        let selection = try XCTUnwrap(StreamSelector.select(info([hdr, preview]),
+            StreamPreferences(onlyHighest: true, allowHDR: true)))
+        let session = HLSSession(selection: selection, preferOfficialCDN: false) { _, _ in Data() }
+        let master = session.masterPlaylist(scheme: "bilihls")
+        XCTAssertFalse(master.contains("I-FRAME"))
+        XCTAssertFalse(master.contains("iframe.m3u8"))
+        XCTAssertTrue(master.contains("bilihls://play/v0m0.m3u8"))
+        XCTAssertTrue(master.contains("VIDEO-RANGE=PQ"))
+    }
+
     func testManualHDROffersSeparateAVCThumbnailsWithoutChangingPlayback() async throws {
         let preview = stream(16, 7, urls: ["https://preview.example/low.m4s"])
         let hdr = stream(126, 12, urls: ["https://primary.example/hdr.m4s", "https://mirror.example/hdr.m4s"])
@@ -322,5 +335,21 @@ final class IFrameStreamTests: XCTestCase {
         XCTAssertTrue(line!.contains(#"URI="v1m0""#))
         XCTAssertTrue(line!.contains(#"CODECS="hev1.1.6.L153.90""#), "video codec only")
         XCTAssertFalse(HLSPlaylist.master(sel, videoURI: { "v\($0)m\($1)" }, audioURI: { "am\($0)" }).contains("I-FRAME"))
+    }
+}
+
+final class HDRFrameMonitorTests: XCTestCase {
+    func testSustainedFrameLossWhileAudioAdvances() {
+        var monitor = HDRFrameMonitor()
+        for t in 0 ... 4 {
+            XCTAssertEqual(monitor.shouldRecover(position: Double(t), fps: 30, dropped: t * 29), t == 4)
+        }
+    }
+
+    func testNoRecoveryForSeekCounterResetOrOneBurst() {
+        var monitor = HDRFrameMonitor()
+        for (time, dropped) in [(0, 0), (2, 55), (4, 56), (6, 110), (90, 230), (92, 280), (94, 0), (96, 56), (97, -1)] {
+            XCTAssertFalse(monitor.shouldRecover(position: Double(time), fps: 30, dropped: dropped))
+        }
     }
 }

@@ -22,6 +22,8 @@ public struct StreamPreferences: Sendable {
     public var maxQuality: Int
     /// Offer only the single best variant instead of a bandwidth ladder.
     public var onlyHighest: Bool
+    /// After a playback failure, only try strictly lower quality IDs on this page.
+    public var belowQuality: Int?
     /// 过滤 60 帧以上: drop high-frame-rate variants (Bilibili's 60 fps qn 74/116) for TVs that stutter on them.
     public var filterHighFramerate: Bool
     /// HDR10 (qn 125) when the display path supports it.
@@ -85,7 +87,8 @@ public enum StreamSelector {
 
     private static func candidates(_ info: PlayInfo, _ prefs: StreamPreferences) -> [DashStream] {
         info.videos.filter { stream in
-            guard prefs.supportedCodecs.contains(stream.codecID),
+            guard stream.id < (prefs.belowQuality ?? Int.max),
+                  prefs.supportedCodecs.contains(stream.codecID),
                   !prefs.filterHighFramerate || stream.frameRate <= highFrameRateThreshold
             else { return false }
             if stream.isHDR {
@@ -94,6 +97,10 @@ public enum StreamSelector {
             }
             return prefs.maxQuality == 0 || stream.id <= prefs.maxQuality
         }
+    }
+
+    public static func qualityIDs(_ info: PlayInfo, _ prefs: StreamPreferences) -> [Int] {
+        Set(candidates(info, prefs).map(\.id)).sorted(by: >)
     }
 
     public static func hdrQualityIDs(_ info: PlayInfo, _ prefs: StreamPreferences) -> Set<Int> {
@@ -106,6 +113,20 @@ public enum StreamSelector {
         var candidates = eligible.filter { !$0.isHDR }
         let thumbnail = candidates.min {
             ($0.codecID == 7 ? 0 : 1, $0.bandwidth) < ($1.codecID == 7 ? 0 : 1, $1.bandwidth)
+        }
+        if prefs.onlyHighest {
+            // Pin one quality so AVPlayer cannot silently switch down before a failure.
+            // Prefer the requested codec within a tier, never at the cost of a better tier.
+            let ids = Set(eligible.map(\.id))
+            let wanted = prefs.manualQuality.flatMap { ids.contains($0) ? $0 : nil }
+            guard let id = wanted ?? ids.max() else { return nil }
+            let tier = eligible.filter { $0.id == id }
+            for codec in [prefs.preferredCodec] + codecFallbackOrder {
+                if let best = tier.filter({ $0.codecID == codec }).max(by: { $0.bandwidth < $1.bandwidth }) {
+                    return selection([best], info, prefs, thumbnail: thumbnail)
+                }
+            }
+            return nil
         }
         // A manual HDR pick can switch codecs without mixing codec families in the HLS ladder.
         if let manual = prefs.manualQuality, let hdr = hdrCandidates.filter({ $0.id == manual }).max(by: { $0.bandwidth < $1.bandwidth }) {
@@ -146,7 +167,6 @@ public enum StreamSelector {
             let picked = videos.drop { $0.id > manual }.prefix(1)
             if !picked.isEmpty { videos = Array(picked) }
         } else {
-            if prefs.onlyHighest { videos = Array(videos.prefix(1)) }
             if let hdr { videos.insert(hdr, at: 0) }
         }
         return selection(videos, info, prefs, thumbnail: thumbnail)

@@ -20,17 +20,26 @@ public struct VideoInitInfo: Equatable, Sendable {
     public var isDolbyVision: Bool { dvProfile != nil }
 
     /// HLS attributes per Apple's HLS Authoring Specification.
-    public func hls(fallbackCodecs: String) -> (codecs: String, supplemental: String?, range: String) {
+    public func hls(fallbackCodecs: String, fallbackRange: String = "SDR") -> (codecs: String, supplemental: String?, range: String) {
         let baseRange: String
         switch transfer {
         case 16: baseRange = "PQ"
         case 18: baseRange = "HLG"
-        default: baseRange = "SDR"
+        case 1: baseRange = "SDR"
+        default: baseRange = fallbackRange
         }
         let level = hevcLevel ?? 153
         let hevcCodecs = "hvc1.\(hevcProfile ?? 2).4.L\(level).b0"
         guard let profile = dvProfile else {
-            // HDR10 / HLG / SDR HEVC: keep the stream's own codec string, range from colr.
+            // The API can advertise hev1 even for an hvc1 sample entry. Match the actual
+            // entry and Main 10 profile instead of passing conflicting metadata to AVKit.
+            if sampleEntry == "hvc1", let profile = hevcProfile, let level = hevcLevel {
+                let parts = fallbackCodecs.split(separator: ".")
+                if parts.count >= 4, Int(parts[1]) == profile, Int(parts[3].dropFirst()) == level {
+                    return ("hvc1." + parts.dropFirst().joined(separator: "."), nil, baseRange)
+                }
+                return (hevcCodecs, nil, baseRange)
+            }
             return (fallbackCodecs, nil, baseRange)
         }
         let dv = String(format: "dvh1.%02d.%02d", profile, dvLevel ?? 6)
@@ -80,7 +89,7 @@ public enum MP4Init {
                 info.dvLevel = ((b2 & 1) << 5) | (b3 >> 3)
                 info.dvCompatibility = b4 >> 4
             case "colr":
-                guard body.count >= 10, fourCC(data, body.lowerBound) == "nclx" else { continue }
+                guard body.count >= 10, ["nclx", "nclc"].contains(fourCC(data, body.lowerBound)) else { continue }
                 info.transfer = Int(u16(data, body.lowerBound + 6))
             case "hvcC":
                 guard body.count >= 13 else { continue }

@@ -64,6 +64,12 @@ public final class HLSSession: @unchecked Sendable {
     public var audioFormat: StreamAudioFormat { audioInfo?.jocComplexity != nil ? .atmos : selection.audioFormat }
     public var lastError: String? { lock.withLock { _lastError } }
 
+    // A pinned 真彩 HDR stream must not expose the low-resolution SDR trick-play
+    // rendition as an alternative when the HDR decoder cannot keep up.
+    private var offersPreviews: Bool {
+        !(selection.videos.count == 1 && selection.videos.first?.id == 125)
+    }
+
     /// Reuse the playback index when the preview track is also in the quality ladder.
     private var thumbnailVariant: Int? {
         if let thumbnail = selection.thumbnailVideo { return selection.videos.firstIndex(of: thumbnail) }
@@ -121,7 +127,7 @@ public final class HLSSession: @unchecked Sendable {
     /// Resolved HLS attributes for a variant (parsed init when available, API heuristics otherwise).
     public func attributes(variant i: Int) -> (codecs: String, supplemental: String?, range: String) {
         let v = selection.videos[i]
-        if let info = lock.withLock({ initInfo[i] }) { return info.hls(fallbackCodecs: v.codecs) }
+        if let info = lock.withLock({ initInfo[i] }) { return info.hls(fallbackCodecs: v.codecs, fallbackRange: v.hlsVideo.range) }
         return v.hlsVideo
     }
 
@@ -130,9 +136,9 @@ public final class HLSSession: @unchecked Sendable {
     }
 
     public func masterPlaylist(scheme: String) -> String {
-        HLSPlaylist.master(selection, mirrors: mirrors, iFrameVariant: thumbnailVariant,
+        HLSPlaylist.master(selection, mirrors: mirrors, iFrameVariant: offersPreviews ? thumbnailVariant : nil,
                            iFrameURI: "\(scheme)://play/iframe.m3u8",
-                           iFrameStream: thumbnailVariant == nil ? selection.thumbnailVideo : nil,
+                           iFrameStream: offersPreviews && thumbnailVariant == nil ? selection.thumbnailVideo : nil,
                            startVariant: startVariant,
                            audioInfo: audioInfo,
                            attributes: { self.attributes(variant: $0) },
@@ -143,6 +149,7 @@ public final class HLSSession: @unchecked Sendable {
     /// Media playlist for a name like "v0m1" (variant 0, mirror 1) or "am0" (audio, mirror 0).
     public func mediaPlaylist(named name: String) async throws -> String {
         if name == "iframe" {
+            guard offersPreviews else { throw URLError(.fileDoesNotExist) }
             let track = thumbnailVariant.map { "v\($0)" } ?? "iframe"
             guard let stream = thumbnailVariant.map({ selection.videos[$0] }) ?? selection.thumbnailVideo,
                   trackURLs[track]?.isEmpty == false else { throw URLError(.fileDoesNotExist) }
@@ -218,6 +225,36 @@ public final class HLSSession: @unchecked Sendable {
         let message = "所有 CDN 线路均无法访问\n" + failures.joined(separator: "\n")
         lock.withLock { _lastError = message }
         throw NSError(domain: "DanmuTV.CDN", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+/// Samples the current access-log event while video is playing at normal speed.
+/// Require two bad windows so a single burst of late frames after a seek is harmless.
+public struct HDRFrameMonitor {
+    private var baseline: (position: Double, dropped: Int)?
+    private var lastPosition: Double?
+    private var previousWindowFailed = false
+
+    public init() {}
+
+    public mutating func shouldRecover(position: Double, fps: Double, dropped: Int) -> Bool {
+        guard position.isFinite, fps.isFinite, fps >= 10, dropped >= 0 else {
+            self = Self()
+            return false
+        }
+        defer { lastPosition = position }
+        guard let start = baseline, let lastPosition, position >= lastPosition, position - lastPosition <= 2.5,
+              dropped >= start.dropped else {
+            baseline = (position, dropped)
+            previousWindowFailed = false
+            return false
+        }
+        let elapsed = position - start.position
+        guard elapsed >= 2 else { return false }
+        baseline = (position, dropped)
+        let severe = Double(dropped - start.dropped) >= elapsed * fps * 0.5
+        defer { previousWindowFailed = severe }
+        return severe && previousWindowFailed
     }
 }
 

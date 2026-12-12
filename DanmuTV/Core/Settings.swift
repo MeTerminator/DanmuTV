@@ -47,8 +47,8 @@ final class AppSettings {
     var defaultSpeed: Double { didSet { defaults.set(defaultSpeed, forKey: "defaultSpeed") } }
     var maxQuality: Int { didSet { defaults.set(maxQuality, forKey: "maxQuality") } }
     var codecPreference: CodecPreference { didSet { defaults.set(codecPreference.rawValue, forKey: "codecPreference") } }
-    /// 仅加载最高分辨率: no bandwidth ladder, always the best allowed quality.
-    var onlyHighestQuality: Bool { didSet { defaults.set(onlyHighestQuality, forKey: "onlyHighestQuality") } }
+    var preferredQuality: Int? { didSet { defaults.set(preferredQuality, forKey: "preferredQuality") } }
+    var preferredAudio: StreamAudioFormat? { didSet { defaults.set(preferredAudio?.rawValue, forKey: "preferredAudio") } }
     var filterHighFramerate: Bool { didSet { defaults.set(filterHighFramerate, forKey: "filterHighFramerate") } }
     var enableHDR: Bool { didSet { defaults.set(enableHDR, forKey: "enableHDR") } }
     var enableDolbyAudio: Bool { didSet { defaults.set(enableDolbyAudio, forKey: "enableDolbyAudio") } }
@@ -137,7 +137,6 @@ final class AppSettings {
             "maxQuality": 0,
             "codecPreference": CodecPreference.hevc.rawValue,
             "filterHighFramerate": false,
-            "onlyHighestQuality": false,
             "enableHDR": true,
             "enableDolbyAudio": true,
             "displayMatchMode": DisplayMatchMode.always.rawValue,
@@ -185,7 +184,8 @@ final class AppSettings {
         maxQuality = defaults.integer(forKey: "maxQuality")
         codecPreference = CodecPreference(rawValue: defaults.string(forKey: "codecPreference") ?? "") ?? .hevc
         filterHighFramerate = defaults.bool(forKey: "filterHighFramerate")
-        onlyHighestQuality = defaults.bool(forKey: "onlyHighestQuality")
+        preferredQuality = defaults.object(forKey: "preferredQuality") as? Int
+        preferredAudio = defaults.string(forKey: "preferredAudio").flatMap(StreamAudioFormat.init(rawValue:))
         enableHDR = defaults.bool(forKey: "enableHDR")
         enableDolbyAudio = defaults.bool(forKey: "enableDolbyAudio")
         displayMatchMode = DisplayMatchMode(rawValue: defaults.string(forKey: "displayMatchMode") ?? "") ?? .always

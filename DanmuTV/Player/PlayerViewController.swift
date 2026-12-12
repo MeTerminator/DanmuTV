@@ -26,7 +26,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     /// Strongly held for the item it serves (AVAssetResourceLoader keeps its delegate weakly).
     private var loader: DashResourceLoader?
     private var playInfo: PlayInfo?
-    /// nil = adaptive (自动).
+    /// nil = highest available quality (自动).
     private var manualQuality: Int?
     private var manualAudio: StreamAudioFormat?
     /// What failed on this page and is avoided when it reloads (see `PlaybackFallbacks`); kept with the page, so a
@@ -44,6 +44,13 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private var timeObserver: Any?
     private var itemObservations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
+    private var failureObserver: NSObjectProtocol?
+    private weak var failedItem: AVPlayerItem?
+    private var progressiveQuality: String?
+    private var initialPosition: Double = 0
+    private weak var positioningItem: AVPlayerItem?
+    private var missingHDRFrameSince: CFTimeInterval?
+    private var hdrFrames = HDRFrameMonitor()
     private var backgroundObserver: NSObjectProtocol?
     private var lastReportedSecond = -1
     private var finishedReported = false
@@ -107,13 +114,13 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private static let reportInterval = 15
     private static let upNextLeadTime: Double = 10
-    private static let maxRecoveryAttempts = 2
 
     private var initialLookup: Task<PlayInfo, Error>?
 
     init(request: PlayRequest, initialLookup: Task<PlayInfo, Error>? = nil) {
         self.initialLookup = initialLookup
-        manualQuality = request.castQuality
+        manualQuality = request.castQuality ?? AppSettings.shared.preferredQuality
+        manualAudio = AppSettings.shared.preferredAudio
         phase = .starting(PlaybackTarget(request: request, story: nil))
         super.init(nibName: nil, bundle: nil)
     }
@@ -249,23 +256,23 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     // MARK: Loading
 
-    private func startLoading(_ start: StartPosition, switchingAudio: Bool = false) {
+    private func startLoading(_ start: StartPosition, switchingTrack: Bool = false) {
         loadTask?.cancel()
         // A reload (quality, codec) while another page is loading: "where it is now" is the old page's time. (While
         // a related video is still being looked up the target is the video playing, and its time is right.)
         var start = start
         if case .current = start, let attached = phase.attached, isSwitchingPage, attached.request.cid != request.cid { start = .resume }
-        loadTask = Task { [weak self] in await self?.load(start, switchingAudio: switchingAudio) }
+        loadTask = Task { [weak self] in await self?.load(start, switchingTrack: switchingTrack) }
     }
 
-    private func load(_ start: StartPosition, switchingAudio: Bool) async {
+    private func load(_ start: StartPosition, switchingTrack: Bool) async {
         do {
             var lookup = initialLookup
             initialLookup = nil
             defer { lookup?.cancel() }
             let info: PlayInfo
             var pageInfo: JSON?
-            if switchingAudio, let cached = playInfo {
+            if switchingTrack, let cached = playInfo {
                 info = cached
             } else if request.resumeLastPage, !request.isPGC, request.entries.count > 1,
                       AppSettings.shared.resumePlayback, BiliClient.shared.currentAccount != nil {
@@ -347,7 +354,13 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                 heatMarkers = []
                 heatBar.set(nil, duration: 0)
             }
-            let stayPaused = switchingAudio && player?.timeControlStatus == .paused
+            let stayPaused = switchingTrack && player?.timeControlStatus == .paused
+            initialPosition = position.flatMap { $0.isFinite ? $0 : nil } ?? 0
+            // Replacing a playing item produces a transient tick at zero. Do not let
+            // opening-credit skips override the seek back to the viewing position.
+            positioningItem = item
+            defer { if positioningItem === item { positioningItem = nil } }
+            player?.pause()
             attach(item, loader: newLoader)
             applyManualDisplayCriteria()
             applySkipMarkers(to: item)
@@ -364,6 +377,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
                 await player?.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
                 try Task.checkCancellation()
             }
+            positioningItem = nil
             if stayPaused { player?.pause() } else { player?.play() }
             updateMenus()
             if let artwork = await artworkItem() {
@@ -416,6 +430,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         // No DASH (old uploads) or nothing the device can decode: single-file MP4.
         guard !request.isPGC else { throw BiliError.api(code: -1, message: "该剧集暂不支持在 Apple TV 上播放") }
         let stream = try await API.progressiveStream(bvid: request.bvid, cid: request.cid)
+        progressiveQuality = stream.qualityName
         Log.player.info("progressive \(stream.qualityName, privacy: .public)")
         return (makeItem(AVURLAsset(url: stream.url, options: headers)), nil)
     }
@@ -432,7 +447,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     /// HDR only when the device/display path can show it and SDR isn't forced.
     private var hdrAllowed: Bool {
-        !fallbacks.hdrFailed && !AppSettings.shared.forceSDR && AVPlayer.eligibleForHDRPlayback
+        !AppSettings.shared.forceSDR && AVPlayer.eligibleForHDRPlayback
     }
 
     private func preferences() -> StreamPreferences {
@@ -442,23 +457,27 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { supported.insert(CodecPreference.hevc.codecID) }
             if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) { supported.insert(CodecPreference.av1.codecID) }
         }
-        return StreamPreferences(preferredCodec: settings.codecPreference.codecID,
-                                 supportedCodecs: supported,
-                                 maxQuality: settings.maxQuality,
-                                 onlyHighest: settings.onlyHighestQuality,
-                                 filterHighFramerate: settings.filterHighFramerate,
-                                 allowHDR: hdrAllowed && settings.enableHDR,
-                                 allowDolbyVision: hdrAllowed && settings.enableDolbyVision && AVPlayer.availableHDRModes.contains(.dolbyVision),
-                                 preferDolbyAudio: settings.enableDolbyAudio,
-                                 preferLosslessAudio: settings.enableLosslessAudio,
-                                 manualQuality: manualQuality,
-                                 manualAudio: manualAudio,
-                                 failedAudioFormats: fallbacks.failedAudioFormats)
+        var prefs = StreamPreferences(preferredCodec: settings.codecPreference.codecID,
+                                      supportedCodecs: supported,
+                                      maxQuality: settings.maxQuality,
+                                      onlyHighest: true,
+                                      filterHighFramerate: settings.filterHighFramerate,
+                                      allowHDR: hdrAllowed && settings.enableHDR,
+                                      allowDolbyVision: hdrAllowed && settings.enableDolbyVision && AVPlayer.availableHDRModes.contains(.dolbyVision),
+                                      preferDolbyAudio: settings.enableDolbyAudio,
+                                      preferLosslessAudio: settings.enableLosslessAudio,
+                                      manualQuality: manualQuality,
+                                      manualAudio: manualAudio,
+                                      failedAudioFormats: fallbacks.failedAudioFormats)
+        prefs.belowQuality = fallbacks.belowQuality
+        return prefs
     }
 
     private func attach(_ item: AVPlayerItem, loader newLoader: DashResourceLoader?) {
         teardownItem()
         loader = newLoader
+        missingHDRFrameSince = nil
+        hdrFrames = HDRFrameMonitor()
         phase.attach()
         prepareDisplayPlan()
         if let player {
@@ -477,7 +496,12 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             }
             rateObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
                 Task { @MainActor in
-                    guard let self, CastReceiver.shared.player === self else { return }
+                    guard let self else { return }
+                    if player.timeControlStatus != .playing {
+                        self.missingHDRFrameSince = nil
+                        self.hdrFrames = HDRFrameMonitor()
+                    }
+                    guard CastReceiver.shared.player === self else { return }
                     switch player.timeControlStatus {
                     case .playing: CastReceiver.shared.playerStateChanged(.playing)
                     case .paused:
@@ -495,7 +519,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             }
         }
         itemObservations = [
-            item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 Task { @MainActor in
                     switch item.status {
                     case .failed: self?.playbackFailed(item)
@@ -517,6 +541,10 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
             CDNHealth.shared.markBad(host)
             Log.player.error("certificate error from \(host, privacy: .public); blocked for this session")
         }
+        failureObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+                                                                   object: item, queue: .main) { [weak self, weak item] _ in
+            MainActor.assumeIsolated { if let item { self?.playbackFailed(item) } }
+        }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.didFinishPage() }
         }
@@ -528,6 +556,8 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         errorLogObserver = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+        failureObserver = nil
     }
 
     /// Hold the clickpad to play faster (2×, or 3× when already at 2×); release to return to the chosen speed.
@@ -571,10 +601,37 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     #endif
 
     private func tick(_ seconds: Double) {
+        guard positioningItem == nil else { return }
         #if DEBUG
         updateTestMarker()
         #endif
         guard seconds.isFinite, let item = player?.currentItem, !isSwitchingPage else { return }
+        if let video = loader?.selection.videos.first, video.isHDR,
+           player?.timeControlStatus == .playing, player?.rate == 1, boostedFrom == nil,
+           view.window?.windowScene?.activationState == .foregroundActive, !PictureInPicture.keeps(self) {
+            let now = CACurrentMediaTime()
+            let dropped = item.accessLog()?.events.last?.numberOfDroppedVideoFrames ?? -1
+            let severeDrops = hdrFrames.shouldRecover(position: seconds, fps: video.frameRate, dropped: dropped)
+            let size = item.presentationSize
+            let actual = max(size.width, size.height)
+            let expected = CGFloat(max(video.width, video.height))
+            // A low-resolution fallback can keep isReadyForDisplay true without
+            // ever displaying the selected HDR track at its native resolution.
+            let lowResolution = video.id == 125 && actual > 0 && actual < expected * 0.6
+            if isReadyForDisplay && !lowResolution {
+                missingHDRFrameSince = nil
+            } else if missingHDRFrameSince == nil {
+                missingHDRFrameSince = now
+            }
+            if severeDrops || missingHDRFrameSince.map({ now - $0 >= 8 }) == true {
+                Log.player.error("HDR unusable: qn=\(video.id) codec=\(video.codecs, privacy: .public) expected=\(expected) actual=\(actual) dropped=\(dropped)")
+                playbackFailed(item)
+                return
+            }
+        } else {
+            missingHDRFrameSince = nil
+            hdrFrames = HDRFrameMonitor()
+        }
         if CastReceiver.shared.player === self {
             CastReceiver.shared.playerProgress(position: seconds, duration: item.duration.seconds)
         }
@@ -923,7 +980,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     private var castQualityIDs: [Int] = []
 
     func castQuality(_ id: Int) {
-        if let target = castQualityIDs.first(where: { $0 <= id }) { selectQuality(target) }
+        if let target = castQualityIDs.first(where: { $0 <= id }) { selectQuality(target, remember: false) }
     }
 
     private func updateCastQuality(_ info: PlayInfo, ids: [Int]) {
@@ -943,12 +1000,15 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     private func updateMenus() {
         guard let info = playInfo else { return }
-        let codec = loader?.selection.videos.first?.codecID
-        let sdrIDs = info.videos.filter { !$0.isHDR && (codec == nil || $0.codecID == codec) }.map(\.id)
-        let qualityIDs = Set(sdrIDs).union(StreamSelector.hdrQualityIDs(info, preferences())).sorted(by: >)
-        let audioFormats = loader == nil ? [] : StreamSelector.audioFormats(info, preferences())
+        var options = preferences()
+        // A failed tier can still be retried explicitly by the viewer.
+        options.belowQuality = nil
+        options.failedAudioFormats = []
+        let qualityIDs = loader == nil ? [] : StreamSelector.qualityIDs(info, options)
+        let audioFormats = loader == nil ? [] : StreamSelector.audioFormats(info, options)
         // Rebuilding while a menu is open collapses it on tvOS: only rebuild when something changed.
-        let signature = [String(describing: manualQuality), qualityIDs.description, String(loader?.selection.videos.map(\.id).description ?? ""),
+        let quality = loader?.selection.videos.first.map { info.qualityName($0.id) } ?? progressiveQuality
+        let signature = [String(describing: manualQuality), qualityIDs.description, quality ?? "", String(request.cid),
                          "\(overlay.danmakuEnabled)\(overlay.danmakuArea)\(overlay.hasMask)\(overlay.maskEnabled)", subtitles.map(\.id).joined(),
                          selectedSubtitle?.id ?? "-", "\(loopEnabled)\(mirrored)\(showsDebug)",
                          audioFormats.map(\.rawValue).joined(separator: ","), manualAudio?.rawValue ?? "-",
@@ -956,7 +1016,7 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         guard signature != menuSignature else { return }
         menuSignature = signature
         updateCastQuality(info, ids: qualityIDs)
-        var menus: [UIMenuElement] = [qualityMenu(info, ids: qualityIDs)]
+        var menus: [UIMenuElement] = [qualityMenu(info, ids: qualityIDs, current: quality)]
         if !audioFormats.isEmpty { menus.append(audioMenu(audioFormats)) }
         menus.append(danmakuMenu())
         if !subtitles.isEmpty { menus.append(subtitleMenu()) }
@@ -965,8 +1025,9 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     }
 
     private func audioMenu(_ formats: [StreamAudioFormat]) -> UIMenu {
-        let selected = manualAudio.flatMap { formats.contains($0) ? $0 : nil }
-        var choices = [UIAction(title: "自动", state: selected == nil ? .on : .off) { [weak self] _ in
+        let selected = manualAudio == loader?.selection.audioFormat ? manualAudio : nil
+        let automatic = selected == nil ? loader.map { "自动（\($0.session.audioFormat.title)）" } ?? "自动" : "自动"
+        var choices = [UIAction(title: automatic, state: selected == nil ? .on : .off) { [weak self] _ in
             self?.selectAudio(nil)
         }]
         choices += formats.map { format in
@@ -979,25 +1040,25 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
     }
 
     private func selectAudio(_ format: StreamAudioFormat?) {
-        guard !isSwitchingPage, format != manualAudio, playInfo != nil else { return }
+        guard !isSwitchingPage, format != manualAudio || !fallbacks.failedAudioFormats.isEmpty, playInfo != nil else { return }
+        AppSettings.shared.preferredAudio = format
         manualAudio = format
-        startLoading(.current, switchingAudio: true)
+        fallbacks.failedAudioFormats = []
+        startLoading(.current, switchingTrack: true)
     }
 
-    private func qualityMenu(_ info: PlayInfo, ids: [Int]) -> UIMenu {
-        var actions = [UIAction(title: "自动", state: manualQuality == nil ? .on : .off) { [weak self] _ in
+    private func qualityMenu(_ info: PlayInfo, ids: [Int], current: String?) -> UIMenu {
+        let selected = manualQuality == loader?.selection.videos.first?.id ? manualQuality : nil
+        let automatic = selected == nil ? current.map { "自动（\($0)）" } ?? "自动" : "自动"
+        var actions = [UIAction(title: automatic, state: selected == nil ? .on : .off) { [weak self] _ in
             self?.selectQuality(nil)
         }]
         for id in ids {
-            actions.append(UIAction(title: info.qualityName(id), state: manualQuality == id ? .on : .off) { [weak self] _ in
+            actions.append(UIAction(title: info.qualityName(id), state: selected == id ? .on : .off) { [weak self] _ in
                 self?.selectQuality(id)
             })
         }
-        let playing = loader?.selection.videos
-        let subtitle = manualQuality == nil
-            ? (playing?.count == 1 ? info.qualityName(playing![0].id) + "（最高）" : "自动")
-            : playing.flatMap { $0.first.map { info.qualityName($0.id) } } ?? "自动"
-        return UIMenu(title: "画质", subtitle: subtitle, image: UIImage(systemName: "slider.horizontal.3"),
+        return UIMenu(title: "画质", subtitle: current, image: UIImage(systemName: "slider.horizontal.3"),
                       options: .singleSelection, children: actions)
     }
 
@@ -1393,10 +1454,14 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
         applySkipMarkers(to: item)
     }
 
-    private func selectQuality(_ id: Int?) {
-        guard id != manualQuality else { return }
+    private func selectQuality(_ id: Int?, remember: Bool = true) {
+        guard !isSwitchingPage else { return }
+        if remember { AppSettings.shared.preferredQuality = id }
+        guard id != manualQuality || fallbacks.belowQuality != nil || fallbacks.forceAVC else { return }
         manualQuality = id
-        startLoading(.current)
+        fallbacks.belowQuality = nil
+        fallbacks.forceAVC = false
+        startLoading(.current, switchingTrack: true)
     }
 
     /// Adds the host serving the current variant to the blacklist and reloads in place.
@@ -1414,38 +1479,51 @@ final class PlayerViewController: AVPlayerViewController, PlayerTeardown {
 
     /// Shows the concrete reason (HTTP status, CDN host, parse failure…).
     private func playbackFailed(_ item: AVPlayerItem) {
-        guard item === player?.currentItem else { return }
+        guard item === player?.currentItem, failedItem !== item, !tornDown, !isSwitchingPage else { return }
+        failedItem = item
         let event = item.errorLog()?.events.last
         let httpStatus = event?.errorStatusCode ?? 0
-        // Signed CDN URLs expire (~2h) and mirrors die: fetch fresh URLs once and continue in place.
-        // A non-HTTP failure on HEVC/AV1 is treated as a decode problem: retry with AVC.
-        if fallbacks.recoveryAttempts < Self.maxRecoveryAttempts {
-            fallbacks.recoveryAttempts += 1
-            let codec = loader?.selection.videos.first?.codecID ?? 7
-            let isNetwork = (400 ..< 600).contains(httpStatus) || event?.errorDomain == NSURLErrorDomain
-            let failing = Self.variantAndMirror(event?.uri)
-            let failedVideo = failing.flatMap { f in loader?.selection.videos.indices.contains(f.variant) == true ? loader?.selection.videos[f.variant] : nil }
-            let audioFormat = loader?.selection.audioFormat ?? .aac
-            let uriIsAudio = event?.uri.map { uri in
-                uri.hasPrefix("\(DashResourceLoader.scheme)://play/am")
-                    || loader?.session.candidates["a"]?.contains(uri) == true
-            } ?? false
-            if !isNetwork {
-                if failedVideo?.isHDR == true || (failing == nil && loader?.selection.hasHDR == true && !uriIsAudio) {
-                    fallbacks.hdrFailed = true
-                    overlay.showToast("HDR 播放失败，已切换为 SDR")
-                } else if audioFormat != .aac, uriIsAudio || failing == nil {
-                    fallbacks.failedAudioFormats.insert(audioFormat)
-                    if let info = playInfo, let next = StreamSelector.audioFormats(info, preferences()).first {
-                        overlay.showToast("\(audioFormat.title)播放失败，正在切换到 \(next.title)")
-                    }
-                } else if codec != 7 {
-                    fallbacks.forceAVC = true
+        let network = (400 ..< 600).contains(httpStatus) || event?.errorDomain == NSURLErrorDomain
+        let audioFailure = event?.uri.map { uri in
+            uri.hasPrefix("\(DashResourceLoader.scheme)://play/am") || loader?.session.candidates["a"]?.contains(uri) == true
+        } ?? false
+        let time = item.currentTime().seconds
+        let resume = StartPosition.at(time.isFinite && time > 0 ? time : initialPosition)
+        if network && !fallbacks.refreshedURLs && item.status == .failed {
+            fallbacks.refreshedURLs = true
+            startLoading(resume)
+            return
+        }
+        if let selection = loader?.selection, let video = selection.videos.first, let info = playInfo {
+            // Unknown failures on premium audio may be audio decoding errors. Keep the
+            // picture quality until audio is ruled out, except for failing HDR video.
+            if audioFailure || (!network && !video.isHDR && event?.uri == nil && selection.audioFormat != .aac) {
+                var prefs = preferences()
+                prefs.failedAudioFormats.insert(selection.audioFormat)
+                if let next = StreamSelector.select(info, prefs) {
+                    fallbacks.failedAudioFormats = prefs.failedAudioFormats
+                    overlay.showToast("音轨播放失败，切换到 \(next.audioFormat.title)")
+                    startLoading(resume)
+                    return
                 }
             }
-            Log.player.error("item failed (HTTP \(httpStatus), codec \(codec)); recovering, attempt \(self.fallbacks.recoveryAttempts)")
-            startLoading(.current)
-            return
+            var prefs = preferences()
+            prefs.belowQuality = video.id
+            if let next = StreamSelector.select(info, prefs)?.videos.first {
+                fallbacks.belowQuality = video.id
+                overlay.showToast("\(info.qualityName(video.id)) 播放失败，切换到 \(info.qualityName(next.id))")
+                startLoading(resume)
+                return
+            }
+            if video.codecID != 7, !fallbacks.forceAVC {
+                prefs = preferences()
+                prefs.supportedCodecs = [7]
+                if StreamSelector.select(info, prefs) != nil {
+                    fallbacks.forceAVC = true
+                    startLoading(resume)
+                    return
+                }
+            }
         }
         var lines = [item.error?.localizedDescription ?? "未知错误"]
         if let event {
