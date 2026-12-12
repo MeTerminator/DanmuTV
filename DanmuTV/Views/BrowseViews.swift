@@ -1,15 +1,33 @@
 import BiliKit
 import SwiftUI
 
+/// Each grid owns its cursor. A late page from a previous refresh cannot advance it.
+@MainActor
+private final class MobileFeedCursor {
+    private var generation = 0
+    private var index = 0
+
+    func fetch(_ feed: API.MobileFeed, page: Int) async throws -> (items: [VideoItem], hasMore: Bool) {
+        if page == 1 { generation += 1 }
+        let current = generation
+        let result = try await feed.load(after: page == 1 ? 0 : index)
+        try Task.checkCancellation()
+        guard current == generation else { throw CancellationError() }
+        index = result.next ?? 0
+        return (result.items, result.next != nil)
+    }
+}
+
 /// 推荐: the lead recommendations on the stage, 继续观看 and 热门 shelves, then the feed.
 struct RecommendView: View {
+    @State private var cursor = MobileFeedCursor()
     @Environment(AccountStore.self) private var accounts
 
     var body: some View {
+        let cursor = cursor
         let loggedIn = accounts.isLoggedIn && !accounts.currentNeedsReLogin
         VideoGrid(stage: ("为你推荐", "更多推荐"), shelves: { AnyView(HomeShelves(showsContinueWatching: loggedIn)) }, dislikes: true) { page in
-            let items = try await API.recommend(freshIndex: page)
-            return (items, true)
+            try await cursor.fetch(.recommend, page: page)
         }
         .id(accounts.currentID)
     }
@@ -70,15 +88,16 @@ private struct HomeShelves: View {
 }
 
 struct PopularView: View {
+    @State private var cursor = MobileFeedCursor()
     @Environment(AppSettings.self) private var settings
     /// Pushed from the home shelf: no stage, a title instead.
     var asPage = false
 
     var body: some View {
+        let cursor = cursor
         let anonymous = settings.popularAnonymous
         VideoGrid(autoRefresh: true, stage: asPage ? nil : ("热门", "更多热门"), fetch: { page in
-            let result = try await API.popular(page: page, anonymous: anonymous)
-            return (result.items, !result.noMore)
+            try await cursor.fetch(.popular(anonymous: anonymous), page: page)
         }, header: {
             if asPage { PageTitle(title: "热门", subtitle: "综合热门，实时更新") }
         })

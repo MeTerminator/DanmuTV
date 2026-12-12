@@ -69,34 +69,6 @@ public enum API {
 
     // MARK: Browse
 
-    /// Personalised home feed. `freshIndex` increments per page.
-    public static func recommend(freshIndex: Int) async throws -> [VideoItem] {
-        let d = try await client.get("https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd",
-                                     ["fresh_type": "4", "ps": "30", "fresh_idx": String(freshIndex), "fresh_idx_1h": String(freshIndex)],
-                                     sign: .wbi)["data"]
-        return d["item"].array.compactMap { j -> VideoItem? in
-            switch j["goto"].stringValue {
-            case "av":
-                return VideoItem(archive: j)
-            case "live":
-                var v = VideoItem(archive: j)
-                v.liveRoomID = j["room_info"]["room_id"].int ?? Int(URL(string: j["uri"].stringValue)?.lastPathComponent ?? "") ?? 0
-                v.views = j["room_info"]["watched_show"]["num"].int ?? v.views
-                v.duration = 0
-                return v.liveRoomID > 0 ? v : nil
-            default:
-                return nil
-            }
-        }
-    }
-
-    /// 热门. `anonymous` drops login cookies so results aren't personalised.
-    public static func popular(page: Int, anonymous: Bool = false) async throws -> (items: [VideoItem], noMore: Bool) {
-        let d = try await client.get("https://api.bilibili.com/x/web-interface/popular",
-                                     ["ps": "20", "pn": String(page)], anonymous: anonymous)["data"]
-        return (d["list"].array.map(VideoItem.init(archive:)), d["no_more"].bool)
-    }
-
     public struct RankingCategory: Identifiable, Hashable, Sendable {
         public let id: Int
         public let name: String
